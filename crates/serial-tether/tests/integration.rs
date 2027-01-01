@@ -374,19 +374,24 @@ fn tio_control_on_pty_returns_unsupported() {
     let pty = spawn_pty();
     let d = spawn_daemon(&[pty.path.clone()]);
 
-    // PTY backend (Fd) does not implement BREAK / DTR / RTS / modem-status.
-    // The daemon should answer -32007 unsupported_serial_op for each.
-    for sub in [
-        vec!["break"],
-        vec!["dtr", "on"],
-        vec!["rts", "on"],
-        vec!["lines"],
-    ] {
+    // A PTY has no modem lines, so these must fail rather than pretend. How
+    // depends on the platform: macOS PTYs reject the baud ioctl and land on
+    // the Fd backend, which answers -32007 unsupported_serial_op. Linux PTYs
+    // open as a regular tty, so the ioctl itself fails with ENOTTY — except
+    // BREAK, which Linux accepts on a PTY as a no-op.
+    let linux = cfg!(target_os = "linux");
+    let mut subs = vec![vec!["dtr", "on"], vec!["rts", "on"], vec!["lines"]];
+    if !linux {
+        subs.push(vec!["break"]);
+    }
+    for sub in subs {
         let (code, _stdout, stderr) = tether_exit(&d, &sub);
         assert_ne!(code, 0, "tether {sub:?} should fail on PTY");
         assert!(
-            stderr.contains("-32007") || stderr.contains("unsupported"),
-            "tether {sub:?} → expected unsupported_serial_op, got: {stderr}"
+            stderr.contains("-32007")
+                || stderr.contains("unsupported")
+                || (linux && (stderr.contains("Not a typewriter") || stderr.contains("Inappropriate ioctl"))),
+            "tether {sub:?} → expected an unsupported-operation error, got: {stderr}"
         );
     }
 }

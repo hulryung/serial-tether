@@ -12,12 +12,14 @@
 //!   cancel-unsafe on PTYs, so we don't use it.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use parking_lot::Mutex;
-use tokio::io::{unix::AsyncFd, AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{unix::AsyncFd, AsyncRead as _, AsyncWrite as _, Interest, ReadBuf};
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use crate::buffer::RingBuffer;
@@ -287,42 +289,37 @@ impl FdPort {
         Ok(Self { fd })
     }
 
-    async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
         loop {
-            let mut guard = self.fd.readable().await?;
-            let raw = self.fd.get_ref().as_raw_fd();
-            // SAFETY: raw fd is valid; buf is a writable slice.
-            let n = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut _, buf.len()) };
-            if n >= 0 {
-                return Ok(n as usize);
+            let mut guard = ready!(self.fd.poll_read_ready(cx))?;
+            let res = guard.try_io(|fd| {
+                // SAFETY: raw fd is valid; buf is a writable slice.
+                let n = unsafe {
+                    libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len())
+                };
+                usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+            });
+            // `Err` here means "would block": readiness was cleared, poll again.
+            if let Ok(res) = res {
+                return Poll::Ready(res);
             }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-                continue;
-            }
-            return Err(e);
         }
     }
 
-    async fn write_all(&self, mut data: &[u8]) -> std::io::Result<()> {
-        while !data.is_empty() {
-            let mut guard = self.fd.writable().await?;
-            let raw = self.fd.get_ref().as_raw_fd();
-            // SAFETY: raw fd is valid; data is a readable slice.
-            let n = unsafe { libc::write(raw, data.as_ptr() as *const _, data.len()) };
-            if n >= 0 {
-                data = &data[n as usize..];
-                continue;
+    fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        loop {
+            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
+            let res = guard.try_io(|fd| {
+                // SAFETY: raw fd is valid; data is a readable slice.
+                let n = unsafe {
+                    libc::write(fd.as_raw_fd(), data.as_ptr() as *const _, data.len())
+                };
+                usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+            });
+            if let Ok(res) = res {
+                return Poll::Ready(res);
             }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                guard.clear_ready();
-                continue;
-            }
-            return Err(e);
         }
-        Ok(())
     }
 }
 
@@ -811,10 +808,95 @@ fn handle_ctrl_closed(
     }
 }
 
+/// A write in progress. `written` advances as the device accepts bytes.
+struct PendingWrite {
+    data: Vec<u8>,
+    written: usize,
+    head_before: u64,
+    ack: tokio::sync::oneshot::Sender<Result<u64, std::io::Error>>,
+    /// Give up if no byte is accepted before this; pushed back on progress.
+    stall_deadline: tokio::time::Instant,
+}
+
+impl PendingWrite {
+    /// Report that the port went away before the write finished.
+    fn fail_disconnected(self) {
+        let err = if self.written == 0 {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "device disconnected")
+        } else {
+            // Not `NotConnected`: clients may retry that one verbatim, which
+            // would send the accepted prefix twice.
+            std::io::Error::other(format!(
+                "device disconnected mid-write ({} of {} bytes sent)",
+                self.written,
+                self.data.len()
+            ))
+        };
+        let _ = self.ack.send(Err(err));
+    }
+}
+
+/// How long a write may make no progress before we give up on it. The kernel
+/// may only report a full tty output buffer writable again once it has nearly
+/// drained, so allow for two 4 KiB buffers at 10 bits/byte on top of a fixed
+/// margin.
+fn write_stall_limit(baud: u32) -> Duration {
+    Duration::from_secs(5) + Duration::from_secs_f64(2.0 * 4096.0 * 10.0 / baud.max(1) as f64)
+}
+
+enum IoEvent {
+    Wrote(std::io::Result<usize>),
+    Read(std::io::Result<usize>),
+}
+
+impl SerialPort {
+    /// Wait for whichever comes first: the device accepting part of `out` (if
+    /// any), or input arriving into `buf`. Waiting on both at once is what
+    /// keeps output visible while the device refuses input. Cancel-safe.
+    async fn next_io(&mut self, out: Option<&[u8]>, buf: &mut [u8]) -> IoEvent {
+        std::future::poll_fn(|cx| {
+            if let Some(out) = out {
+                if let Poll::Ready(r) = self.poll_write(cx, out) {
+                    return Poll::Ready(IoEvent::Wrote(r));
+                }
+            }
+            self.poll_read(cx, buf).map(IoEvent::Read)
+        })
+        .await
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        match self {
+            SerialPort::Real(s) => Pin::new(s).poll_write(cx, data),
+            SerialPort::Fd(p) => p.poll_write(cx, data),
+        }
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        match self {
+            SerialPort::Real(s) => {
+                let mut rb = ReadBuf::new(buf);
+                Pin::new(s).poll_read(cx, &mut rb).map_ok(|()| rb.filled().len())
+            }
+            SerialPort::Fd(p) => p.poll_read(cx, buf),
+        }
+    }
+
+    /// Throw away bytes the kernel still holds for the device. Closing a real
+    /// tty otherwise blocks while it tries to drain them, which never finishes
+    /// if the device isn't accepting input.
+    fn discard_output(&mut self) {
+        if let SerialPort::Real(s) = self {
+            use tokio_serial::SerialPort as _;
+            let _ = s.clear(tokio_serial::ClearBuffer::Output);
+        }
+    }
+}
+
 /// Per-session IO loop. Returns when the device disconnects (or we're forced
 /// to reconnect). The string is a short reason for diagnostics.
 async fn run_io_session(
-    port: SerialPort,
+    mut port: SerialPort,
     buffer: &RingBuffer,
     rx: &mut mpsc::Receiver<WriteJob>,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
@@ -822,70 +904,117 @@ async fn run_io_session(
     state: &Arc<Mutex<DeviceState>>,
     force_reconnect: &Notify,
 ) -> String {
-    match port {
-        SerialPort::Real(mut s) => {
-            let mut read_buf = [0u8; 4096];
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = force_reconnect.notified() => return "forced reconnect".to_string(),
-                    msg = ctrl_rx.recv() => {
-                        let Some(msg) = msg else { return "control channel closed".into() };
-                        match handle_ctrl_real(&mut s, msg, cfg, state).await {
-                            CtrlOutcome::Continue => {}
-                            CtrlOutcome::ExitSession(reason) => return reason,
-                        }
-                    }
-                    job = rx.recv() => {
-                        let Some(job) = job else { return "writer channel closed".into() };
-                        let WriteJob { data, ack } = job;
-                        let (head_before, _) = buffer.snapshot_seqs();
-                        let res = s.write_all(&data).await.map(|_| head_before);
-                        let failed = res.is_err();
-                        let _ = ack.send(res);
-                        if failed {
-                            return "write error".to_string();
-                        }
-                    }
-                    read = s.read(&mut read_buf) => {
-                        match read {
-                            Ok(0) => return "EOF".to_string(),
-                            Ok(n) => buffer.push(&read_buf[..n]),
-                            Err(e) => return format!("read error: {e}"),
-                        }
-                    }
+    let mut pending: Option<PendingWrite> = None;
+    let reason = io_loop(
+        &mut port, &mut pending, buffer, rx, ctrl_rx, cfg, state, force_reconnect,
+    )
+    .await;
+    if let Some(w) = pending {
+        w.fail_disconnected();
+        port.discard_output();
+    }
+    reason
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn io_loop(
+    port: &mut SerialPort,
+    pending: &mut Option<PendingWrite>,
+    buffer: &RingBuffer,
+    rx: &mut mpsc::Receiver<WriteJob>,
+    ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
+    cfg: &Arc<Mutex<SerialConfig>>,
+    state: &Arc<Mutex<DeviceState>>,
+    force_reconnect: &Notify,
+) -> String {
+    let next_stall_deadline =
+        || tokio::time::Instant::now() + write_stall_limit(cfg.lock().baud);
+    let mut read_buf = [0u8; 4096];
+    let kicked = force_reconnect.notified();
+    tokio::pin!(kicked);
+    loop {
+        let stall_deadline = pending.as_ref().map(|w| w.stall_deadline);
+        let out = pending.as_ref().map(|w| &w.data[w.written..]);
+        tokio::select! {
+            biased;
+            _ = &mut kicked => return "forced reconnect".to_string(),
+            msg = ctrl_rx.recv() => {
+                let Some(msg) = msg else { return "control channel closed".into() };
+                let outcome = match port {
+                    SerialPort::Real(s) => handle_ctrl_real(s, msg, cfg, state).await,
+                    SerialPort::Fd(_) => handle_ctrl_fd(msg, cfg, state).await,
+                };
+                if let CtrlOutcome::ExitSession(reason) = outcome {
+                    return reason;
+                }
+                // A long BREAK shouldn't count against the write.
+                if let Some(w) = pending.as_mut() {
+                    w.stall_deadline = next_stall_deadline();
                 }
             }
-        }
-        SerialPort::Fd(p) => {
-            let mut read_buf = [0u8; 4096];
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = force_reconnect.notified() => return "forced reconnect".to_string(),
-                    msg = ctrl_rx.recv() => {
-                        let Some(msg) = msg else { return "control channel closed".into() };
-                        match handle_ctrl_fd(msg, cfg, state).await {
-                            CtrlOutcome::Continue => {}
-                            CtrlOutcome::ExitSession(reason) => return reason,
+            job = rx.recv(), if pending.is_none() => {
+                let Some(WriteJob { data, ack }) = job else {
+                    return "writer channel closed".into();
+                };
+                let (head_before, _) = buffer.snapshot_seqs();
+                if data.is_empty() {
+                    let _ = ack.send(Ok(head_before));
+                    continue;
+                }
+                *pending = Some(PendingWrite {
+                    data,
+                    written: 0,
+                    head_before,
+                    ack,
+                    stall_deadline: next_stall_deadline(),
+                });
+            }
+            // Checked before IO so a chatty device can't postpone it forever.
+            _ = async { tokio::time::sleep_until(stall_deadline.unwrap()).await },
+                if stall_deadline.is_some() =>
+            {
+                let w = pending.take().expect("deadline implies a pending write");
+                tracing::warn!(
+                    written = w.written, total = w.data.len(),
+                    "device is not accepting input; dropping write"
+                );
+                let stalled = |sent: usize, total: usize| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "device is not accepting input ({sent} of {total} bytes sent) — \
+                             check flow control / wiring"
+                        ),
+                    )
+                };
+                let _ = w.ack.send(Err(stalled(w.written, w.data.len())));
+                // Fail what queued up behind it too, rather than making each
+                // job wait out its own stall.
+                while let Ok(job) = rx.try_recv() {
+                    let _ = job.ack.send(Err(stalled(0, job.data.len())));
+                }
+            }
+            ev = port.next_io(out, &mut read_buf) => match ev {
+                IoEvent::Read(Ok(0)) => return "EOF".to_string(),
+                IoEvent::Read(Ok(n)) => buffer.push(&read_buf[..n]),
+                IoEvent::Read(Err(e)) => return format!("read error: {e}"),
+                IoEvent::Wrote(res) => {
+                    let mut w = pending.take().expect("wrote implies a pending write");
+                    match res {
+                        Ok(n) => {
+                            w.written += n;
+                            if w.written == w.data.len() {
+                                let _ = w.ack.send(Ok(w.head_before));
+                            } else {
+                                if n > 0 {
+                                    w.stall_deadline = next_stall_deadline();
+                                }
+                                *pending = Some(w);
+                            }
                         }
-                    }
-                    job = rx.recv() => {
-                        let Some(job) = job else { return "writer channel closed".into() };
-                        let WriteJob { data, ack } = job;
-                        let (head_before, _) = buffer.snapshot_seqs();
-                        let res = p.write_all(&data).await.map(|_| head_before);
-                        let failed = res.is_err();
-                        let _ = ack.send(res);
-                        if failed {
+                        Err(e) => {
+                            let _ = w.ack.send(Err(e));
                             return "write error".to_string();
-                        }
-                    }
-                    read = p.read(&mut read_buf) => {
-                        match read {
-                            Ok(0) => return "EOF".to_string(),
-                            Ok(n) => buffer.push(&read_buf[..n]),
-                            Err(e) => return format!("read error: {e}"),
                         }
                     }
                 }

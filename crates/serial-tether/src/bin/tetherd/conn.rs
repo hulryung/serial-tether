@@ -4,8 +4,9 @@
 //! name. Requests that may block (e.g. `expect`) are spawned on their own task
 //! so they don't stall the rest of the connection.
 //!
-//! v0 has no `cancel` support — outstanding tasks are simply tracked and
-//! aborted when the connection drops.
+//! v0 has no `cancel` support — outstanding tasks are tracked per connection
+//! and aborted when it drops, so a dead client can't keep holding the writer
+//! lock.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,7 +17,8 @@ use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
+use tokio::task::JoinSet;
 use tokio_util::codec::Framed;
 
 use tether_protocol::{
@@ -31,6 +33,13 @@ pub struct ConnState {
     initialized: Mutex<bool>,
     client_kind: Mutex<Option<String>>,
     sessions: Mutex<HashSet<String>>,
+    /// Subset of `sessions` the fan-out tasks deliver to. A session joins only
+    /// once its `attach` response is queued: clients can't route `data` for a
+    /// session id they haven't been told about yet, and would drop it.
+    streaming: Mutex<HashSet<String>>,
+    /// Pulsed when `streaming` grows, so a replay starts even if the device
+    /// stays quiet.
+    streaming_changed: Notify,
     /// True for transports that require token authentication (TCP).
     /// False for transports authenticated by the OS (Unix domain sockets).
     requires_auth: bool,
@@ -42,6 +51,8 @@ impl ConnState {
             initialized: Mutex::new(false),
             client_kind: Mutex::new(None),
             sessions: Mutex::new(HashSet::new()),
+            streaming: Mutex::new(HashSet::new()),
+            streaming_changed: Notify::new(),
             requires_auth,
         }
     }
@@ -60,6 +71,16 @@ impl ConnState {
     }
     pub fn remove_session(&self, id: &str) {
         self.sessions.lock().remove(id);
+        self.streaming.lock().remove(id);
+    }
+    /// Begin fan-out to every attached session.
+    fn start_streaming(&self) {
+        let ids = self.session_ids();
+        self.streaming.lock().extend(ids);
+        self.streaming_changed.notify_waiters();
+    }
+    fn streaming_ids(&self) -> Vec<String> {
+        self.streaming.lock().iter().cloned().collect()
     }
     pub fn has_session(&self, id: &str) -> bool {
         self.sessions.lock().contains(id)
@@ -95,12 +116,9 @@ where
     // to it. Phase 6 will pull this into a tighter helper, but the current
     // shape already works for N devices.
     //
-    // Cadence: we always try to drain the buffer first, then only `wait`
-    // when there's nothing to emit. This sidesteps a notify-race where
-    // `notify_waiters()` from `RingBuffer::push` is lost while this task
-    // is mid-emit — without it, fast bursts of serial data become a
-    // sawtooth ("plays then pauses then plays") because we'd sleep on
-    // wait() with un-emitted data already buffered.
+    // Cadence: subscribe to both wake-up sources, drain the buffer, and only
+    // sleep when there was nothing to emit. Subscribing first means a push or
+    // an attach that lands mid-scan still wakes us.
     let mut fanout_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     for dev in state.devices.values() {
         let fanout_state = state.clone();
@@ -109,8 +127,10 @@ where
         let dev = dev.clone();
         fanout_tasks.push(tokio::spawn(async move {
             loop {
+                let pushed = dev.buffer.pushed();
+                let attached = fanout_conn.streaming_changed.notified();
                 let mut emitted_anything = false;
-                for sid in fanout_conn.session_ids() {
+                for sid in fanout_conn.streaming_ids() {
                     let Some(session) = fanout_state.sessions.get(&sid) else { continue };
                     // Skip sessions bound to a different device.
                     if session.lock().device_id != dev.id {
@@ -149,12 +169,11 @@ where
                         emitted_anything = true;
                     }
                 }
-                // Only sleep on `wait()` when no session had pending data.
-                // If any session emitted, immediately loop again to pick up
-                // bytes that arrived while we were encoding/sending — those
-                // arrivals' `notify_waiters()` would have been a no-op.
                 if !emitted_anything {
-                    dev.buffer.wait().await;
+                    tokio::select! {
+                        _ = pushed => {}
+                        _ = attached => {}
+                    }
                 }
             }
         }));
@@ -194,6 +213,10 @@ where
         }));
     }
 
+    // In-flight blocking requests (`expect`, `run`, ...). Owned here so they
+    // can be aborted the moment the connection drops.
+    let mut blocking: JoinSet<()> = JoinSet::new();
+
     // Message dispatch loop.
     while let Some(item) = source.next().await {
         let msg = match item {
@@ -220,8 +243,9 @@ where
         let state_cl = state.clone();
         let conn_cl = conn.clone();
         if is_blocking_method(&req.method) {
+            while blocking.try_join_next().is_some() {} // reap finished ones
             let out_tx_cl = out_tx.clone();
-            tokio::spawn(async move {
+            blocking.spawn(async move {
                 let resp = dispatch(&state_cl, &conn_cl, &req.method, req.params).await;
                 let response = match resp {
                     Ok(value) => Response::ok(req.id, value),
@@ -236,14 +260,18 @@ where
                 Err(e) => Response::err(req.id, e),
             };
             let _ = out_tx.send(Message::Response(response));
+            if req.method == "attach" {
+                conn.start_streaming();
+            }
         }
     }
 
     // Cleanup.
     for t in &fanout_tasks { t.abort(); }
     for t in &device_event_tasks { t.abort(); }
-    drop(out_tx);
-    let _ = writer_task.await;
+    // Stop in-flight requests before releasing locks: `run` drops its lock
+    // guard here, and a queued `lock` can no longer acquire one afterwards.
+    blocking.shutdown().await;
     for sid in conn.session_ids() {
         // Free a writer lock this session held before it's gone — otherwise
         // an exclusive `lock` from a client that crashed/disconnected mid-
@@ -251,6 +279,9 @@ where
         handlers::release_lock_for_session(&state, &sid);
         state.sessions.remove(&sid);
     }
+    // Last, because flushing to a peer that stopped reading may take a while.
+    drop(out_tx);
+    let _ = writer_task.await;
     Ok(())
 }
 
@@ -271,6 +302,12 @@ async fn dispatch(
     params: Option<Value>,
 ) -> Result<Value, tether_protocol::ProtocolError> {
     use tether_protocol::error::ErrorCode;
+    // `hello` is where the TCP auth token is checked, so nothing else may run
+    // before it succeeds. Gate here rather than per handler so a new method
+    // can't forget to.
+    if method != "hello" && !conn.is_initialized() {
+        return Err(tether_protocol::ProtocolError::new(ErrorCode::NotInitialized));
+    }
     match method {
         "hello" => handlers::hello(state, conn, params).await,
         "attach" => handlers::attach(state, conn, params).await,

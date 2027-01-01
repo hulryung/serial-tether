@@ -142,9 +142,6 @@ pub async fn attach(
     conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
-    if !conn.is_initialized() {
-        return Err(err(ErrorCode::NotInitialized));
-    }
     let p: AttachParams = parse_params(params)?;
     let mode = SessionMode::parse(&p.mode)
         .ok_or_else(|| err_with(ErrorCode::InvalidParams, format!("bad mode: {}", p.mode)))?;
@@ -861,6 +858,9 @@ async fn acquire_lock(
     exclusive: bool,
 ) -> Result<(), ProtocolError> {
     loop {
+        // Subscribe before checking the holder, so a release that lands between
+        // the check and the await below still wakes us.
+        let released = lock.released.notified();
         {
             let mut h = lock.holder.lock();
             match h.as_mut() {
@@ -895,7 +895,7 @@ async fn acquire_lock(
             }
             _ => {
                 // queue — wait for the next release notification.
-                lock.released.notified().await;
+                released.await;
             }
         }
     }
@@ -1089,9 +1089,9 @@ async fn expect_loop(
                 })));
             }
             let remain = to - elapsed;
-            let _ = tokio::time::timeout(remain, device.buffer.wait()).await;
+            let _ = tokio::time::timeout(remain, device.buffer.wait_past(cursor)).await;
         } else {
-            device.buffer.wait().await;
+            device.buffer.wait_past(cursor).await;
         }
     }
 }

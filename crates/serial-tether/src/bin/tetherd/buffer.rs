@@ -103,9 +103,26 @@ impl RingBuffer {
         (out, g.head_seq, lag)
     }
 
-    /// Wait until new data is pushed.
-    pub async fn wait(&self) {
-        self.notify.notified().await;
+    /// Wait until the buffer holds data at or after `cursor` (i.e. until a
+    /// `read_from(cursor)` would return something). Returns immediately if it
+    /// already does, so a push landing between the caller's last `read_from`
+    /// and this call is never missed.
+    pub async fn wait_past(&self, cursor: u64) {
+        loop {
+            // Subscribe *before* checking: a `Notified` receives every
+            // `notify_waiters()` issued after its creation.
+            let pushed = self.notify.notified();
+            if self.inner.lock().head_seq > cursor {
+                return;
+            }
+            pushed.await;
+        }
+    }
+
+    /// Future that resolves on the next `push` after this call. Create it
+    /// before scanning the buffer, await it after, and no push is missed.
+    pub fn pushed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 }
 
@@ -134,6 +151,16 @@ mod tests {
         assert!(data.is_empty());
         assert_eq!(cursor, 3);
         assert!(lag.is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_past_sees_data_pushed_before_the_wait() {
+        let r = RingBuffer::new(8);
+        let (_, cursor, _) = r.read_from(0);
+        r.push(b"x"); // lands between the read and the wait
+        tokio::time::timeout(std::time::Duration::from_secs(1), r.wait_past(cursor))
+            .await
+            .expect("must not sleep on data that is already buffered");
     }
 
     #[test]

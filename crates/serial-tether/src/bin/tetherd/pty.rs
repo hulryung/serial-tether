@@ -231,7 +231,7 @@ pub fn spawn_pty_bridge(
                 let (chunk, new_cursor, _lag) = buffer.read_from(cursor);
                 cursor = new_cursor;
                 if chunk.is_empty() {
-                    buffer.wait().await;
+                    buffer.wait_past(cursor).await;
                     continue;
                 }
                 // Bound how long we'll wait for the host tool to drain the
