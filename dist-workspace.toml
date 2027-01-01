@@ -21,3 +21,10 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+# Build every target on pull requests too (upload the archives to the workflow
+# run, publish nothing), so a broken runner shows up before a tag is pushed.
+pr-run-mode = "upload"
+
+# dist 0.31 builds this target on macos-14, which GitHub has retired.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
