@@ -53,13 +53,15 @@ where
     // (preserving scripted behavior). Skipped for commands that don't target a
     // device (status / list-devices / ports).
     if cli.device_id.is_none() && command_needs_device(&cmd) {
-        let interactive = interactive_allowed(cli.no_interactive);
+        let interactive =
+            interactive_allowed(cli.no_interactive) && !cli.json && !is_scripted(&cmd);
         if let Some(id) = maybe_pick_device(&mut framed, &mut next_id, interactive).await? {
             eprintln!("tether: using device `{id}`.");
             cli.device_id = Some(id);
         }
     }
 
+    let label = format!("tether {}", command_name(&cmd));
     match cmd {
         Cmd::Status => {
             let mut v = call(&mut framed, &mut next_id, "status", json!({})).await?;
@@ -112,10 +114,35 @@ where
                     }
                 }
             }
-            print_json_or_pairs(&v, cli.json);
+            print_status(&v, cli.device_id.as_deref(), cli.json);
+        }
+        Cmd::Log { lines, from_seq, max_output_bytes } => {
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "ro", &label).await?;
+            let row = device_row(&mut framed, &mut next_id, cli.device_id.as_deref()).await;
+            let oldest = row["buffer"]["tail_seq"].as_u64().unwrap_or(0);
+            let newest = row["buffer"]["head_seq"].as_u64().unwrap_or(0);
+            // A position past the end is from before the daemon restarted.
+            let start = from_seq.filter(|s| (oldest..=newest).contains(s)).unwrap_or(oldest);
+            // `\z` matches right away, at the end of what is buffered.
+            let p = ExpectParams {
+                session_id,
+                pattern: r"\z".into(),
+                regex: true,
+                timeout_ms: Some(1000),
+                strip_ansi: true,
+                strip_echo: None,
+                from_seq: Some(start),
+                max_bytes: Some(u64::MAX),
+                // The reply has to fit in one 1 MiB line, in base64.
+                max_output_bytes: Some(max_output_bytes.min(512 * 1024)),
+            };
+            let v = call(&mut framed, &mut next_id, "expect", serde_json::to_value(p).unwrap()).await?;
+            let missed = from_seq.is_some_and(|s| s != start);
+            let lines = lines.or(if from_seq.is_none() { Some(100) } else { None });
+            print_log(&v, lines, missed, cli.json);
         }
         Cmd::Send { data, base64: is_b64, newline } => {
-            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", &label).await?;
             let mut p = SendParams {
                 session_id: session_id.clone(),
                 data: None,
@@ -133,6 +160,7 @@ where
                 "send",
                 serde_json::to_value(p).unwrap(),
                 cli.auto_reconnect,
+                cli.device_id.as_deref(),
             )
             .await?;
             print_json_or_pairs(&v, cli.json);
@@ -143,8 +171,9 @@ where
             literal,
             strip_ansi,
             max_output_bytes,
+            from_seq,
         } => {
-            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "ro", &label).await?;
             let p = ExpectParams {
                 session_id,
                 pattern: pattern.clone(),
@@ -152,7 +181,7 @@ where
                 timeout_ms: Some(timeout_ms),
                 strip_ansi,
                 strip_echo: None,
-                from_seq: None,
+                from_seq,
                 max_bytes: None,
                 max_output_bytes: Some(max_output_bytes),
             };
@@ -162,15 +191,16 @@ where
                 "expect",
                 serde_json::to_value(p).unwrap(),
                 cli.auto_reconnect,
+                cli.device_id.as_deref(),
             )
             .await
             {
                 Ok(v) => print_match_result(&v, cli.json),
-                Err(e @ CliError::Timeout(_)) => {
-                    eprintln!(
-                        "tether: timeout after {timeout_ms}ms waiting for {pattern:?}"
-                    );
-                    return Err(e);
+                Err(CliError::Timeout { partial, .. }) => {
+                    return Err(CliError::Timeout {
+                        partial,
+                        message: format!("timeout after {timeout_ms}ms waiting for {pattern:?}"),
+                    });
                 }
                 Err(e) => return Err(e),
             }
@@ -186,28 +216,38 @@ where
             preempt,
             newline,
         } => {
-            // Fill in `-u` and `--newline` from the device's console
-            // personality when the caller omitted them.
-            let personality =
-                fetch_personality(&mut framed, &mut next_id, cli.device_id.as_deref()).await;
-            let until = match until.or_else(|| personality.prompt.clone()) {
-                Some(u) => u,
-                None => {
-                    let dflag = dflag_fragment(cli.device_id.as_deref());
-                    return Err(CliError::Connection(format!(
-                        "tether: run needs a --until/-u pattern (none given and the device has \
-                         no `prompt=` configured).\n  \
-                         e.g. tether{dflag} run \"{data}\" -u \"<prompt-regex>\"\n  \
-                         or set `prompt=` on the device (see -D / daemon config)."
-                    )));
-                }
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", &label).await?;
+            // Without `-u` this is a command at a prompt, so both the prompt
+            // and the line terminator follow from the console. With it, the
+            // data may be anything (one key for a boot menu, say) and goes out
+            // as given.
+            let at_prompt = until.is_none();
+            let personality = if at_prompt {
+                fetch_personality(&mut framed, &mut next_id, cli.device_id.as_deref(), &session_id).await
+            } else {
+                Personality::from_row(&device_row(&mut framed, &mut next_id, cli.device_id.as_deref()).await["device"])
             };
-            // Line terminator: explicit flag, else the device default, else
-            // `none` (run's historical default).
-            let newline = newline
-                .or_else(|| personality.newline.clone())
-                .unwrap_or_else(|| "none".to_string());
-            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
+            let (until, literal) = match until {
+                Some(u) => (u, literal),
+                None => match personality.prompt_regex() {
+                    Some(re) => (re, false),
+                    None => {
+                        let dflag = dflag_fragment(cli.device_id.as_deref());
+                        return Err(CliError::Usage(format!(
+                            "run needs a --until/-u pattern: the device has no `prompt=` \
+                             configured and is not sitting at a prompt tether recognises.\n  \
+                             e.g. tether{dflag} run \"{data}\" -u \"<prompt-regex>\" --newline cr"
+                        )));
+                    }
+                },
+            };
+            let terminated = data.ends_with(['\r', '\n']);
+            let newline = match newline.or(personality.newline) {
+                Some(n) => n,
+                None if at_prompt && !terminated => "cr".into(),
+                None => "none".into(),
+            };
+            let unsent = newline == "none" && !terminated;
             let p = RunParams {
                 session_id,
                 data: None,
@@ -229,15 +269,20 @@ where
                 "run",
                 serde_json::to_value(p).unwrap(),
                 cli.auto_reconnect,
+                cli.device_id.as_deref(),
             )
             .await
             {
                 Ok(v) => print_match_result(&v, cli.json),
-                Err(e @ CliError::Timeout(_)) => {
-                    eprintln!(
-                        "tether: timeout after {timeout_ms}ms waiting for {until:?}"
-                    );
-                    return Err(e);
+                Err(CliError::Timeout { partial, .. }) => {
+                    let mut message = format!("timeout after {timeout_ms}ms waiting for {until:?}");
+                    if unsent {
+                        message.push_str(
+                            ". No line ending was sent, so a command is still waiting for Enter: \
+                             add --newline cr",
+                        );
+                    }
+                    return Err(CliError::Timeout { partial, message });
                 }
                 Err(e) => return Err(e),
             }
@@ -250,21 +295,10 @@ where
             preempt,
             newline,
         } => {
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", &label).await?;
             let personality =
-                fetch_personality(&mut framed, &mut next_id, cli.device_id.as_deref()).await;
+                fetch_personality(&mut framed, &mut next_id, cli.device_id.as_deref(), &session_id).await;
             let dflag = dflag_fragment(cli.device_id.as_deref());
-            // shell=none is a raw/non-shell console: `exec` can't work there.
-            // Fail fast with the run/send/expect recipe instead of hanging
-            // until the timeout on an end marker that will never appear.
-            if personality.shell == "none" {
-                return Err(CliError::Connection(format!(
-                    "tether: device is configured `shell=none` (raw/non-shell console) — \
-                     `exec` needs a shell.\n  \
-                     Use: tether{dflag} run \"{data}\" -u \"<prompt-regex>\" --newline cr\n  \
-                     or:  tether{dflag} send \"...\" --newline cr  then  \
-                     tether{dflag} expect \"<pattern>\""
-                )));
-            }
             // Line terminator. U-Boot must use CR only: its CLI runs a command
             // per CR and repeats the previous command on a bare LF, so CRLF
             // double-executes. Force `cr` there regardless of the flag (warn if
@@ -285,28 +319,28 @@ where
                     .or_else(|| personality.newline.clone())
                     .unwrap_or_else(|| "cr".to_string())
             };
-            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
-            let nsh = personality.shell == "nsh";
-            let (wrapped, until, begin_marker) = if nsh {
-                wrap_exec_command_nsh(&data, &newline)
-            } else {
-                wrap_exec_command(&data)
+            let Ok(framing) = Framing::choose(&data, &personality, &newline) else {
+                return Err(CliError::Usage(format!(
+                    "the device is configured `shell=none` without a `prompt=`, so `exec` can't \
+                     tell where the output ends.\n  \
+                     Add `prompt=` to the device, or use: \
+                     tether{dflag} run \"{data}\" -u \"<prompt-regex>\" --newline cr"
+                )));
             };
             let p = RunParams {
                 session_id,
                 data: None,
-                data_text: Some(apply_newline(wrapped, &newline)),
+                data_text: Some(apply_newline(framing.send.clone(), &newline)),
                 until: UntilSpec {
-                    pattern: until,
+                    pattern: framing.until.clone(),
                     regex: true,
                     strip_ansi,
                 },
                 timeout_ms: Some(timeout_ms),
                 preempt,
-                // We bracket the output with begin/end markers and slice
-                // between them client-side, so the daemon's first-line echo
-                // stripping (which breaks on wrapped command lines) is off.
-                strip_echo: false,
+                // With markers, the output is cut out on this side: the daemon's
+                // first-line echo stripping breaks on wrapped command lines.
+                strip_echo: framing.kind == FramingKind::Prompt,
                 max_bytes: None,
                 max_output_bytes: Some(max_output_bytes),
             };
@@ -316,46 +350,39 @@ where
                 "run",
                 serde_json::to_value(p).unwrap(),
                 cli.auto_reconnect,
+                cli.device_id.as_deref(),
             )
             .await
             {
-                Ok(mut v) => {
-                    if nsh {
-                        extract_nsh_output(
-                            &mut v,
-                            &data,
-                            &begin_marker,
-                            personality.prompt.as_deref(),
-                        );
-                    }
-                    // Mirror the device command's status, ssh-style: Some(0) ok,
-                    // Some(n) → that code, None → unknown (non-POSIX status).
-                    return match print_exec_result(&v, &begin_marker, cli.json) {
+                // Mirror the device command's status, ssh-style.
+                Ok(v) => {
+                    return match framing.print_result(v, cli.json) {
                         Some(0) => Ok(()),
                         Some(code) => Err(CliError::RemoteExit(code)),
                         None => Err(CliError::UnknownExecStatus),
                     };
                 }
-                Err(CliError::Timeout(buffered)) => {
-                    exec_timeout_hint(
+                Err(CliError::Timeout { mut partial, .. }) => {
+                    let message = exec_timeout_hint(
                         timeout_ms,
-                        buffered.as_deref(),
-                        &begin_marker,
+                        &partial.output,
+                        &framing,
                         &personality,
                         &dflag,
                         &data,
                     );
-                    return Err(CliError::Timeout(buffered));
+                    partial.output = framing.partial_output(&partial.output);
+                    return Err(CliError::Timeout { partial, message });
                 }
                 Err(e) => return Err(e),
             }
         }
         Cmd::Tail { from } => {
-            let session_id = attach(&mut framed, &mut next_id, &from, cli.device_id.as_deref(), "rw", "tether").await?;
+            let session_id = attach(&mut framed, &mut next_id, &from, cli.device_id.as_deref(), "rw", &label).await?;
             tail_loop(&mut framed, &session_id).await?;
         }
         Cmd::Shell { from } => {
-            let session_id = attach(&mut framed, &mut next_id, &from, cli.device_id.as_deref(), "rw", "tether").await?;
+            let session_id = attach(&mut framed, &mut next_id, &from, cli.device_id.as_deref(), "rw", &label).await?;
             shell_loop(framed, session_id, cli.device_id.clone()).await?;
             return Ok(());
         }
@@ -434,7 +461,7 @@ where
                             "tether: reconnect requested but device is still disconnected after {timeout_ms}ms"
                         ),
                     }
-                    return Err(CliError::DeviceDisconnected);
+                    return Err(CliError::DeviceDisconnected("device is still disconnected".into()));
                 }
             }
         }
@@ -478,8 +505,8 @@ where
                 None if esp32_run => RESET_ESP32_RUN.to_string(),
                 None if esp32_usb => RESET_ESP32_USB_DOWNLOAD.to_string(),
                 None => {
-                    return Err(CliError::Connection(
-                        "tether reset: say how — --esp32-run (reboot), --esp32 or --esp32-usb \
+                    return Err(CliError::Usage(
+                        "reset: say how — --esp32-run (reboot), --esp32 or --esp32-usb \
                          (download mode), or --seq \"dtr=0+rts=1 wait=100 dtr=0+rts=0\".\n\
                          (Line state 1=asserted, 0=deasserted; wait=<ms>.)"
                             .into(),
@@ -540,10 +567,11 @@ where
         Cmd::Sync { idle_ms, timeout_ms } => {
             // Nudge the console with its configured line terminator (CR by
             // default, which suits U-Boot and most serial shells).
-            let personality =
-                fetch_personality(&mut framed, &mut next_id, cli.device_id.as_deref()).await;
+            let personality = Personality::from_row(
+                &device_row(&mut framed, &mut next_id, cli.device_id.as_deref()).await["device"],
+            );
             let nudge = apply_newline(String::new(), personality.newline.as_deref().unwrap_or("cr"));
-            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
+            let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", &label).await?;
             call(
                 &mut framed,
                 &mut next_id,
@@ -649,7 +677,7 @@ where
             pattern: "(?s).+".into(),
             regex: true,
             timeout_ms: Some(step.as_millis() as u32),
-            strip_ansi: false,
+            strip_ansi: true,
             strip_echo: None,
             from_seq: None,
             max_bytes: None,
@@ -668,7 +696,7 @@ where
                 }
                 last_growth = std::time::Instant::now();
             }
-            Err(CliError::Timeout(_)) => {
+            Err(CliError::Timeout { .. }) => {
                 if last_growth.elapsed() >= idle && !accumulated.is_empty() {
                     break;
                 }

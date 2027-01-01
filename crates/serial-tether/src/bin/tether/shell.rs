@@ -6,12 +6,15 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
-use tether_protocol::message::RpcId;
+use tether_protocol::message::{ResponsePayload, RpcId};
 use tether_protocol::{Message, NdjsonCodec, Notification, Request, SendParams};
 
 use crate::output::output_lines_suffix;
 use crate::reset::esp32_line_hint;
 use crate::rpc::CliError;
+
+/// Ids from here on belong to requests made by Ctrl-A escapes.
+const FIRST_ESCAPE_ID: i64 = 1 << 40;
 
 /// Interactive raw-mode shell. Spins up:
 /// - a sender task that drains an mpsc channel of outgoing JSON-RPC messages,
@@ -80,12 +83,25 @@ where
     // Reader task: stream `data` notifications for our session straight to
     // stdout, and surface `device` (dis|re)connect events to stderr.
     let target = session_id.clone();
-    let reader = tokio::spawn(async move {
+    let mut reader = tokio::spawn(async move {
+        let mut last_note: Option<std::time::Instant> = None;
         while let Some(item) = source.next().await {
             let Ok(msg) = item else { break };
             let msg = match msg {
                 Message::Response(r) => {
-                    let _ = resp_tx.send(r);
+                    let id = match r.id {
+                        RpcId::Number(n) => n,
+                        RpcId::Text(_) => continue,
+                    };
+                    if id >= FIRST_ESCAPE_ID {
+                        let _ = resp_tx.send(r);
+                    } else if let ResponsePayload::Err { error } = r.payload {
+                        // Keystrokes that went nowhere. One note per burst.
+                        if last_note.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
+                            eprint!("\r\n[not sent: {}]\r\n", error.message);
+                        }
+                        last_note = Some(std::time::Instant::now());
+                    }
                     continue;
                 }
                 other => other,
@@ -146,7 +162,10 @@ where
         }
     });
 
-    let mut next_id: i64 = 1_000_000;
+    // `send`s and the requests behind Ctrl-A escapes are numbered apart, so the
+    // reader knows which responses somebody is waiting for.
+    let mut next_id: i64 = FIRST_ESCAPE_ID;
+    let mut send_id: i64 = 1_000_000;
     let mut escape_pending = false;
     // Fallback for toggling with Ctrl-A D / R when the daemon is too old to
     // report the lines. Both are conventionally asserted on a fresh port.
@@ -232,7 +251,18 @@ where
         eprint!("\r\n");
     };
 
-    'main: while let Some(chunk) = stdin_rx.recv().await {
+    let mut daemon_gone = false;
+    'main: loop {
+        let chunk = tokio::select! {
+            chunk = stdin_rx.recv() => match chunk {
+                Some(chunk) => chunk,
+                None => break,
+            },
+            _ = &mut reader => {
+                daemon_gone = true;
+                break;
+            }
+        };
         let mut buffer: Vec<u8> = Vec::with_capacity(chunk.len());
         for &b in &chunk {
             if escape_pending {
@@ -240,7 +270,7 @@ where
                 match b {
                     b'q' | b'Q' => {
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                         }
                         break 'main;
                     }
@@ -250,18 +280,25 @@ where
                         // Flush any keystrokes accumulated before the escape so
                         // they don't get mixed into the post-escape output.
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                             buffer.clear();
                         }
                         let id = next_id; next_id += 1;
                         let req = Request::new(RpcId::Number(id), "status", json!({}));
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { result }) => {
-                                let device = result.get("device").cloned().unwrap_or(json!({}));
+                            Some(ResponsePayload::Ok { result }) => {
+                                // `device` is the default one; ours is in the list.
+                                let device = device_id
+                                    .as_deref()
+                                    .and_then(|want| {
+                                        result["devices"].as_array()?.iter().find(|d| d["id"] == want)
+                                    })
+                                    .map_or(&result["device"], |row| &row["device"])
+                                    .clone();
                                 print_config_inline(&device);
                             }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
+                            Some(ResponsePayload::Err { error }) => {
                                 eprint!("\r\n[config error: {}]\r\n", error.message);
                             }
                             None => eprint!("\r\n[config: timeout]\r\n"),
@@ -269,14 +306,14 @@ where
                     }
                     b'v' | b'V' => {
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                             buffer.clear();
                         }
                         let id = next_id; next_id += 1;
                         let req = Request::new(RpcId::Number(id), "list_ports", json!({}));
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { result }) => {
+                            Some(ResponsePayload::Ok { result }) => {
                                 let empty = Vec::<Value>::new();
                                 let ports = result
                                     .get("ports")
@@ -284,7 +321,7 @@ where
                                     .unwrap_or(&empty);
                                 print_ports_inline(ports);
                             }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
+                            Some(ResponsePayload::Err { error }) => {
                                 eprint!("\r\n[list_ports error: {}]\r\n", error.message);
                             }
                             None => eprint!("\r\n[list_ports: timeout]\r\n"),
@@ -292,7 +329,7 @@ where
                     }
                     b'b' | b'B' => {
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                             buffer.clear();
                         }
                         let id = next_id; next_id += 1;
@@ -303,10 +340,10 @@ where
                         );
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { .. }) => {
+                            Some(ResponsePayload::Ok { .. }) => {
                                 eprint!("\r\n[break: 250ms]\r\n");
                             }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
+                            Some(ResponsePayload::Err { error }) => {
                                 eprint!("\r\n[break error: {}]\r\n", error.message);
                             }
                             None => eprint!("\r\n[break: timeout]\r\n"),
@@ -314,7 +351,7 @@ where
                     }
                     b'd' | b'D' | b'r' | b'R' => {
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                             buffer.clear();
                         }
                         // Someone else may have moved the lines (`tether reset`,
@@ -322,7 +359,7 @@ where
                         let id = next_id; next_id += 1;
                         let req = Request::new(RpcId::Number(id), "read_modem_status", target(json!({})));
                         let _ = msg_tx.send(Message::Request(req));
-                        if let Some(tether_protocol::message::ResponsePayload::Ok { result }) =
+                        if let Some(ResponsePayload::Ok { result }) =
                             recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await
                         {
                             dtr_on = result.get("dtr").and_then(|b| b.as_bool()).unwrap_or(dtr_on);
@@ -338,14 +375,14 @@ where
                         let req = Request::new(RpcId::Number(id), method, target(json!({"on": want})));
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { .. }) => {
+                            Some(ResponsePayload::Ok { .. }) => {
                                 *on = want;
                                 eprint!("\r\n[{name}: {}]\r\n", if want { "asserted" } else { "deasserted" });
                                 if let Some(hint) = esp32_line_hint(dtr_on, rts_on) {
                                     eprint!("[note: {hint}]\r\n");
                                 }
                             }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
+                            Some(ResponsePayload::Err { error }) => {
                                 eprint!("\r\n[{name} error: {}]\r\n", error.message);
                             }
                             None => eprint!("\r\n[{name}: timeout]\r\n"),
@@ -353,7 +390,7 @@ where
                     }
                     b'l' | b'L' => {
                         if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
+                            let _ = send_bytes(&buffer, &mut send_id);
                             buffer.clear();
                         }
                         let id = next_id; next_id += 1;
@@ -364,7 +401,7 @@ where
                         );
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { result }) => {
+                            Some(ResponsePayload::Ok { result }) => {
                                 let bit = |k: &str| result.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
                                 let m = |b| if b { "1" } else { "0" };
                                 eprint!(
@@ -373,7 +410,7 @@ where
                                     output_lines_suffix(&result)
                                 );
                             }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
+                            Some(ResponsePayload::Err { error }) => {
                                 eprint!("\r\n[lines error: {}]\r\n", error.message);
                             }
                             None => eprint!("\r\n[lines: timeout]\r\n"),
@@ -389,7 +426,7 @@ where
                 buffer.push(b);
             }
         }
-        if !buffer.is_empty() && !send_bytes(&buffer, &mut next_id) {
+        if !buffer.is_empty() && !send_bytes(&buffer, &mut send_id) {
             break;
         }
     }
@@ -398,6 +435,9 @@ where
     drop(msg_tx);
     let _ = sender.await;
     reader.abort();
+    if daemon_gone {
+        return Err(CliError::Connection("the daemon closed the connection".into()));
+    }
     Ok(())
 }
 
@@ -409,7 +449,7 @@ pub async fn recv_response_for(
     want_id: i64,
     resp_rx: &mut tokio::sync::mpsc::UnboundedReceiver<tether_protocol::Response>,
     timeout: std::time::Duration,
-) -> Option<tether_protocol::message::ResponsePayload> {
+) -> Option<ResponsePayload> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remain = deadline.saturating_duration_since(tokio::time::Instant::now());

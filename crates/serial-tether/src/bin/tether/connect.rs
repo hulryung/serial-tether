@@ -2,16 +2,14 @@
 
 use std::io::IsTerminal;
 
-use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_util::codec::Framed;
 
-use tether_protocol::message::{ResponsePayload, RpcId};
-use tether_protocol::{HelloParams, Message, NdjsonCodec, Request};
+use tether_protocol::NdjsonCodec;
 
-use crate::cli::{Cli, Cmd, AGENTS_GUIDE};
+use crate::cli::{is_scripted, Cli, Cmd, AGENTS_GUIDE};
 use crate::commands::run_with_stream;
 use crate::rpc::{call, CliError};
 
@@ -209,6 +207,17 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
 
     // Whether the user pinned an endpoint. When they didn't (bare `tether`),
     // we may auto-start a session daemon below instead of erroring out.
+    // Session-wide defaults, so that `-s` / `-d` needn't go on every command.
+    // `-D` names a port of its own, which neither of them applies to.
+    if cli.device.is_none() {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        if cli.socket.is_none() && cli.name.is_none() {
+            cli.socket = var("TETHER_SOCKET");
+        }
+        if cli.device_id.is_none() {
+            cli.device_id = var("TETHER_DEVICE");
+        }
+    }
     let explicit_endpoint = cli.socket.is_some() || cli.name.is_some();
 
     // Resolve --socket vs --name vs default into a single canonical endpoint
@@ -228,6 +237,21 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
     // terminal; scripts/pipes keep the original "no daemon" error so automation
     // isn't surprised by a prompt.
     let interactive = interactive_allowed(cli.no_interactive);
+    // May we stop and ask? Not in commands meant for scripts, even on a PTY.
+    let may_ask = interactive && !cli.json && !cli.cmd.as_ref().is_some_and(is_scripted);
+
+    // Nobody at the default address: use the daemon that is running elsewhere,
+    // typically the private one behind someone's `tether /dev/ttyUSB0`. This is
+    // what lets an agent join a terminal that is already open.
+    if !explicit_endpoint && cli.device.is_none() {
+        if let Some(d) = find_other_daemon(cli.socket.as_deref().unwrap(), cli.device_id.as_deref(), may_ask).await? {
+            if std::io::stderr().is_terminal() {
+                eprintln!("tether: joining the daemon at {} ({})", d.socket, d.summary());
+            }
+            cli.socket = Some(d.socket);
+        }
+    }
+
     if !explicit_endpoint && cli.device.is_none() && cli.device_id.is_none() && interactive {
         if let Endpoint::Uds(path) = endpoint_kind(cli.socket.as_deref().unwrap()) {
             if !uds_daemon_alive(path).await {
@@ -253,7 +277,7 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
                         match pick_index(
                             "tether: no daemon running. Pick a serial port to open (this session only):",
                             &labels,
-                            interactive,
+                            may_ask,
                         ) {
                             Some(i) => {
                                 eprintln!("tether: opening {} for this session.", ports[i].path);
@@ -279,17 +303,16 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
     // open /dev/ttyUSB0" failure where the existing user's session gets
     // garbled or kicked.
     if let Some(device) = cli.device.as_deref() {
-        if let Some(found) = find_daemon_managing_device(device).await {
+        if let Some((socket, device_id)) = find_daemon_managing_device(device).await {
             eprintln!(
-                "tether: device {device} is already managed by daemon at {} (id: {})",
-                found.socket, found.device_id
+                "tether: device {device} is already managed by daemon at {socket} (id: {device_id})"
             );
             eprintln!(
                 "tether: attaching as a client — no new daemon spawned, the existing session keeps running."
             );
-            cli.socket = Some(found.socket);
+            cli.socket = Some(socket);
             if cli.device_id.is_none() {
-                cli.device_id = Some(found.device_id);
+                cli.device_id = Some(device_id);
             }
             cli.device = None;
         }
@@ -328,123 +351,127 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
     }
 }
 
-/// Result of `find_daemon_managing_device`: the socket of an existing
-/// daemon plus the daemon-side device id matching the requested OS path.
+/// A daemon found running on this machine.
 #[derive(Debug)]
-pub struct ExistingDaemon {
+pub struct LiveDaemon {
     pub socket: String,
-    pub device_id: String,
+    /// `(id, path)` of each device.
+    pub devices: Vec<(String, String)>,
+    /// Started by the current user.
+    pub mine: bool,
 }
 
-/// Scan local UDS sockets and return the daemon that already manages the
-/// given OS device path, if any. Used to short-circuit standalone-mode
-/// (`-D <PATH>`) when a long-lived `tetherd` is already running for that
-/// device — spawning a second daemon there would have both processes
-/// fighting for the port, garbling the existing user's session.
-///
-/// Implementation:
-///   - Glob `/tmp/tetherd*.sock`.
-///   - Probe each in parallel: `hello` then `list_devices`, ≤300ms each.
-///   - Match by exact `device.path` string. Stale sockets / dead daemons
-///     just time out and get skipped.
-///
-/// TCP daemons are out of scope on purpose — they require an explicit
-/// `-s tcp://...`, the user / agent isn't going to surprise themselves
-/// with one.
-pub async fn find_daemon_managing_device(target: &str) -> Option<ExistingDaemon> {
-    use futures::future::join_all;
-
-    let entries = match std::fs::read_dir("/tmp") {
-        Ok(e) => e,
-        Err(_) => return None,
-    };
-    let candidates: Vec<std::path::PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
-            name.starts_with("tetherd") && name.ends_with(".sock")
-        })
-        .collect();
-
-    if candidates.is_empty() {
-        return None;
+impl LiveDaemon {
+    fn summary(&self) -> String {
+        let devices: Vec<String> =
+            self.devices.iter().map(|(id, path)| format!("{id} = {path}")).collect();
+        devices.join(", ")
     }
+}
 
-    let probes = candidates.into_iter().map(|sock_path| {
-        let target = target.to_string();
-        async move {
-            tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                probe_daemon_devices(sock_path.clone(), &target),
-            )
-            .await
-            .ok()
-            .flatten()
+/// Every daemon with a Unix socket in the usual places: `/tmp/tetherd*.sock`,
+/// and `/tmp/tether-*.sock` for the private ones of standalone mode. Sockets
+/// that don't answer within 300 ms (left over from a crash) are skipped. TCP
+/// daemons always need an explicit `-s`.
+async fn live_daemons() -> Vec<LiveDaemon> {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let me = unsafe { libc::geteuid() };
+    let Ok(entries) = std::fs::read_dir("/tmp") else { return Vec::new() };
+    let probes = entries.filter_map(|e| e.ok()).filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        let ours = name.starts_with("tetherd") || name.starts_with("tether-");
+        if !ours || !name.ends_with(".sock") {
+            return None;
         }
+        let mine = e.metadata().ok()?.uid() == me;
+        let socket = format!("/tmp/{name}");
+        Some(async move {
+            let limit = std::time::Duration::from_millis(300);
+            let devices = tokio::time::timeout(limit, probe_daemon(&socket)).await.ok()??;
+            Some(LiveDaemon { socket, devices, mine })
+        })
     });
-
-    // First daemon whose device path matches wins.
-    join_all(probes).await.into_iter().flatten().next()
+    let mut found: Vec<LiveDaemon> =
+        futures::future::join_all(probes).await.into_iter().flatten().collect();
+    found.sort_by(|a, b| a.socket.cmp(&b.socket));
+    found
 }
 
-/// Open one UDS socket, send `hello` + `list_devices`, return a hit if
-/// any device's path matches `target`.
-pub async fn probe_daemon_devices(
-    sock_path: std::path::PathBuf,
-    target: &str,
-) -> Option<ExistingDaemon> {
-    let stream = UnixStream::connect(&sock_path).await.ok()?;
-    let mut framed = Framed::new(stream, NdjsonCodec::new());
-
-    // hello (auth_token=None — UDS is OS-authenticated)
-    let hello = Request::new(
-        RpcId::Number(1),
-        "hello",
-        serde_json::to_value(HelloParams {
-            protocol_version: tether_protocol::PROTOCOL_VERSION.to_string(),
-            client: tether_protocol::ClientInfo {
-                name: "tether-probe".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                kind: "agent".into(),
-            },
-            auth_token: None,
-        })
-        .ok()?,
-    );
-    framed.send(Message::Request(hello)).await.ok()?;
-    // Drain hello response (we don't care about its content).
-    let _ = framed.next().await;
-
-    // list_devices
-    let list = Request::new(RpcId::Number(2), "list_devices", json!({}));
-    framed.send(Message::Request(list)).await.ok()?;
-    let resp = match framed.next().await? {
-        Ok(Message::Response(r)) => r,
-        _ => return None,
-    };
-    let result = match resp.payload {
-        ResponsePayload::Ok { result } => result,
-        _ => return None,
-    };
-    let devices = result.get("devices")?.as_array()?;
-    for d in devices {
-        let path = d.get("path").and_then(|s| s.as_str()).unwrap_or("");
-        if path == target {
-            let id = d.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
-            if id.is_empty() {
-                return None; // shouldn't happen in v0.8+, but defensive
-            }
-            return Some(ExistingDaemon {
-                socket: sock_path.to_string_lossy().to_string(),
-                device_id: id,
-            });
+/// The daemon to use when nothing listens on `default`. `None` if something
+/// does, or if there is no other daemon either.
+async fn find_other_daemon(
+    default: &str,
+    device_id: Option<&str>,
+    may_ask: bool,
+) -> Result<Option<LiveDaemon>, CliError> {
+    if uds_daemon_alive(default).await {
+        return Ok(None);
+    }
+    // Only our own: joining happens without being asked for by name.
+    let mut found = live_daemons().await;
+    found.retain(|d| d.mine);
+    if let Some(id) = device_id {
+        if found.iter().any(|d| d.devices.iter().any(|(x, _)| x == id)) {
+            found.retain(|d| d.devices.iter().any(|(x, _)| x == id));
         }
     }
-    None
+    if found.len() <= 1 {
+        return Ok(found.pop());
+    }
+    let labels: Vec<String> =
+        found.iter().map(|d| format!("{}  ({})", d.socket, d.summary())).collect();
+    match pick_index("tether: several daemons are running. Pick one:", &labels, may_ask) {
+        Some(i) => Ok(Some(found.swap_remove(i))),
+        None => Err(CliError::Connection(format!(
+            "several daemons are running; pick one with -s <socket>:\n  {}",
+            labels.join("\n  ")
+        ))),
+    }
+}
+
+/// The daemon that already manages the port in a `-D` value, if any, and the
+/// device's id there. Starting a second one would have both read from the port
+/// and garble the session that is already open.
+async fn find_daemon_managing_device(spec: &str) -> Option<(String, String)> {
+    let target = port_identity(spec_path(spec));
+    live_daemons().await.into_iter().find_map(|d| {
+        let (id, _) = d.devices.into_iter().find(|(_, path)| port_identity(path) == target)?;
+        Some((d.socket, id))
+    })
+}
+
+/// The path in `[ID=]PATH[,KEY=VAL...]`.
+fn spec_path(spec: &str) -> &str {
+    let head = spec.split(',').next().unwrap_or(spec);
+    head.split_once('=').map_or(head, |(_, path)| path)
+}
+
+/// Make two names of one port compare equal: symlinks (`/dev/serial/by-id/...`)
+/// and the macOS `tty.` / `cu.` pairs.
+fn port_identity(path: &str) -> String {
+    let real = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    match real.strip_prefix("/dev/tty.") {
+        Some(rest) => format!("/dev/cu.{rest}"),
+        None => real,
+    }
+}
+
+/// Ask one daemon for its devices, as `(id, path)`.
+async fn probe_daemon(socket: &str) -> Option<Vec<(String, String)>> {
+    let stream = UnixStream::connect(socket).await.ok()?;
+    let mut framed = Framed::new(stream, NdjsonCodec::new());
+    let mut next_id = 1;
+    let hello = json!({
+        "protocol_version": tether_protocol::PROTOCOL_VERSION,
+        "client": {"name": "tether-probe", "version": env!("CARGO_PKG_VERSION"), "kind": "agent"},
+    });
+    call(&mut framed, &mut next_id, "hello", hello).await.ok()?;
+    let v = call(&mut framed, &mut next_id, "list_devices", json!({})).await.ok()?;
+    let text = |v: &serde_json::Value| v.as_str().map(String::from);
+    v["devices"].as_array()?.iter().map(|d| Some((text(&d["id"])?, text(&d["path"])?))).collect()
 }
 
 /// RAII guard that owns the spawned daemon child. On drop, sends SIGTERM
@@ -720,5 +747,18 @@ mod tests {
             .map(|c| c.path)
             .collect();
         assert_eq!(paths, ["/dev/ttyUSB0", "/dev/ttyACM0"]);
+    }
+
+    #[test]
+    fn spec_path_ignores_id_and_settings() {
+        assert_eq!(spec_path("/dev/ttyUSB0"), "/dev/ttyUSB0");
+        assert_eq!(spec_path("b0=/dev/ttyUSB0"), "/dev/ttyUSB0");
+        assert_eq!(spec_path("/dev/ttyUSB0,shell=uboot,prompt==> "), "/dev/ttyUSB0");
+    }
+
+    #[test]
+    fn port_identity_joins_macos_pairs() {
+        assert_eq!(port_identity("/dev/tty.usb-nope"), port_identity("/dev/cu.usb-nope"));
+        assert_ne!(port_identity("/dev/ttyUSB98"), port_identity("/dev/ttyUSB99"));
     }
 }

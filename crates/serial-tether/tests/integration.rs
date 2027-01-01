@@ -1038,6 +1038,30 @@ fn spawn_fake_nsh(path: &str) {
     });
 }
 
+/// A monitor with a `mon> ` prompt and no shell behind it: echoes the line and
+/// prints `ran <line>`. `hang` prints PANIC and never returns to the prompt.
+fn spawn_fake_monitor(path: &str) {
+    use std::io::{Read, Write};
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let mut b = [0u8; 1];
+        while matches!(f.read(&mut b), Ok(1)) {
+            if b[0] != b'\r' {
+                line.push(b[0] as char);
+                continue;
+            }
+            let out = match line.as_str() {
+                "" => "\r\n\x1b[32mmon> \x1b[0m".to_string(),
+                "hang" => "hang\r\nPANIC\r\n".to_string(),
+                _ => format!("{line}\r\nran {line}\r\nmon> "),
+            };
+            line.clear();
+            let _ = f.write_all(out.as_bytes());
+        }
+    });
+}
+
 #[test]
 fn concurrent_runs_do_not_leak_the_echo() {
     // Each `run` ends at the prompt, and the next one in the queue starts
@@ -1105,15 +1129,160 @@ fn concurrent_execs_on_nsh_keep_outputs_apart() {
 }
 
 #[test]
-fn exec_on_nsh_registered_as_posix_says_what_to_set() {
+fn nsh_is_recognised_without_configuration() {
     let pair = spawn_pty_pair();
     spawn_fake_nsh(&pair.b);
     let d = spawn_daemon(&[format!("nx={}", pair.a)]);
 
-    let (code, _, err) =
-        tether_exit(&d, &["-d", "nx", "exec", "echo hi", "--timeout-ms", "800"]);
-    assert_eq!(code, 124, "stderr:\n{err}");
-    assert!(err.contains("shell=nsh"), "hint should name shell=nsh, got:\n{err}");
+    // The very first command: the board hasn't printed anything yet.
+    let (code, out, err) = tether_exit(&d, &["exec", "echo hi"]);
+    assert_eq!((code, out.as_str()), (0, "hi\r\n"), "stderr:\n{err}");
+    let (code, out, _) = tether_exit(&d, &["exec", "nosuch"]);
+    assert_eq!((code, out.as_str()), (1, "nsh: nosuch: command not found\r\n"));
+    // `run` finds the prompt and the line ending too.
+    let (code, out, err) = tether_exit(&d, &["run", "echo hi"]);
+    assert_eq!((code, out.as_str()), (0, "hi\r\n"), "stderr:\n{err}");
+
+    let v = tether_json(&d, &["list-devices"]);
+    assert_eq!(v["devices"][0]["shell"], "posix", "the configured value must not change");
+    assert_eq!(v["devices"][0]["detected_shell"], "nsh");
+    assert_eq!(v["devices"][0]["detected_prompt"], "nsh> ");
+}
+
+#[test]
+fn exec_works_at_a_plain_prompt() {
+    let pair = spawn_pty_pair();
+    spawn_fake_monitor(&pair.b);
+    // Recognised, and declared.
+    for spec in [format!("m={}", pair.a), format!("m={},shell=none,prompt=mon> ", pair.a)] {
+        let d = spawn_daemon(&[spec]);
+        let (code, out, err) = tether_exit(&d, &["exec", "help"]);
+        assert_eq!((code, out.as_str()), (8, "ran help\r\n"), "stderr:\n{err}");
+        let v = tether_json(&d, &["exec", "help"]);
+        assert_eq!(v["output"], "ran help\r\n");
+        assert!(v["exit_code"].is_null() && v.get("error").is_none(), "{v}");
+        // The prompt comes without its colours, so it can be used as a pattern.
+        assert_eq!(tether_json(&d, &["sync"])["prompt_candidate"], "mon> ");
+    }
+}
+
+#[test]
+fn timeouts_hand_back_what_the_device_printed() {
+    let pair = spawn_pty_pair();
+    spawn_fake_monitor(&pair.b);
+    let d = spawn_daemon(&[format!("m={}", pair.a)]);
+    let args = ["run", "boot", "-u", "never", "--newline", "cr", "--timeout-ms", "400"];
+
+    let (code, out, err) = tether_exit(&d, &args);
+    assert_eq!((code, out.as_str()), (124, "ran boot\r\nmon> \n"), "stderr:\n{err}");
+    assert!(err.contains("timeout after 400ms"), "{err}");
+    let v = tether_json(&d, &args);
+    assert_eq!(v["error"], "timeout");
+    assert_eq!(v["output"], "ran boot\r\nmon> ");
+
+    // `exec`: the same, minus its own markers.
+    let v = tether_json(&d, &["exec", "hang", "--timeout-ms", "400"]);
+    assert_eq!((&v["error"], &v["output"]), (&"timeout".into(), &"PANIC\r\n".into()), "{v}");
+
+    let (_, _, err) = tether_exit(&d, &["run", "x", "-u", "never", "--timeout-ms", "100"]);
+    assert!(err.contains("--newline cr"), "should point out the missing Enter: {err}");
+}
+
+#[test]
+fn log_and_from_seq_read_what_already_arrived() {
+    let pair = spawn_pty_pair();
+    spawn_fake_monitor(&pair.b);
+    let d = spawn_daemon(&[format!("m={}", pair.a)]);
+    let sent = tether_json(&d, &["send", "one", "--newline", "cr"]);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // The reply came before `expect` started.
+    let seq = sent["sent_at_seq"].to_string();
+    let v = tether_json(&d, &["expect", "ran one", "--from-seq", &seq]);
+    assert_eq!(v["matched"], true, "{v}");
+
+    let v = tether_json(&d, &["log"]);
+    assert_eq!(v["output"], "one\r\nran one\r\nmon> ");
+    assert_eq!(v["truncated"], false);
+    let (code, out, _) = tether_exit(&d, &["log", "-n", "2"]);
+    assert_eq!((code, out.as_str()), (0, "ran one\r\nmon> \n"));
+
+    // Only what is new since then.
+    tether_exit(&d, &["exec", "two"]);
+    let v = tether_json(&d, &["log", "--from-seq", &v["end_seq"].to_string()]);
+    assert_eq!(v["output"], "two\r\nran two\r\nmon> ");
+}
+
+#[test]
+fn a_private_daemon_is_found_by_device_id() {
+    // No -s and nobody at /tmp/tetherd.sock: what an agent sees when a person
+    // has `tether /dev/ttyUSB0` open.
+    let pair = spawn_pty_pair();
+    spawn_fake_monitor(&pair.b);
+    let id = format!("join{}", std::process::id());
+    let _d = spawn_daemon(&[format!("{id}={}", pair.a)]);
+    let tether = |args: &[&str], dev: &str| {
+        let out = Command::new(TETHER).args(args).env("TETHER_DEVICE", dev).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    assert_eq!(tether(&["-d", &id, "exec", "hi"], ""), (Some(8), "ran hi\r\n".into()));
+    assert_eq!(tether(&["exec", "hi"], &id), (Some(8), "ran hi\r\n".into()));
+}
+
+#[test]
+fn a_second_daemon_leaves_the_first_ones_socket_alone() {
+    let (a, b) = (spawn_pty(), spawn_pty());
+    let mut d = spawn_daemon(std::slice::from_ref(&a.path));
+    let second = Command::new(TETHERD).args(["-s", &d.socket, "-D", &b.path]).output().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already listening"));
+    assert_eq!(tether_exit(&d, &["status"]).0, 0);
+
+    // And it cleans up after itself on SIGTERM.
+    unsafe { libc::kill(d.child.id() as i32, libc::SIGTERM) };
+    d.child.wait().unwrap();
+    assert!(!Path::new(&d.socket).exists());
+}
+
+#[test]
+fn shell_ends_with_the_daemon_and_reports_lost_input() {
+    use std::io::{BufRead, BufReader, Write};
+    let pair = spawn_pty_pair();
+    let mut d = spawn_daemon(&[pair.a.clone()]);
+    let mut shell = Command::new(TETHER)
+        .args(["-s", &d.socket, "shell"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = shell.stdin.take().unwrap();
+    let mut notes = BufReader::new(shell.stderr.take().unwrap()).lines();
+
+    let mut locker = Command::new(TETHER)
+        .args(["-s", &d.socket, "pty", "--lock", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(locker.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    keys.write_all(b"ls\r").unwrap();
+    let note = notes.by_ref().map(|l| l.unwrap()).find(|l| !l.trim().is_empty()).unwrap();
+    assert!(note.contains("not sent") && note.contains("locked"), "{note}");
+
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = shell.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "shell still running without a daemon");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(3));
+    let _ = locker.wait();
 }
 
 #[test]
@@ -1248,7 +1417,7 @@ fn exec_shell_none_refuses_immediately() {
 
     let (code, _out, stderr, elapsed) =
         tether_exit_timed(&d, &["-d", "raw", "exec", "anything", "--timeout-ms", "8000"]);
-    assert_eq!(code, 3, "shell=none exec should be a connection-class refusal (3)\nstderr:\n{stderr}");
+    assert_eq!(code, 1, "shell=none exec should be a usage error (1)\nstderr:\n{stderr}");
     assert!(
         stderr.contains("shell=none") && stderr.contains("run"),
         "refusal should name shell=none and point at run/send/expect, got:\n{stderr}"
@@ -1304,7 +1473,7 @@ fn run_without_until_or_prompt_errors() {
 
     let (code, _out, stderr, elapsed) =
         tether_exit_timed(&d, &["run", "something", "--timeout-ms", "8000"]);
-    assert_eq!(code, 3, "missing -u with no prompt= should be a usage/connection error\nstderr:\n{stderr}");
+    assert_eq!(code, 1, "missing -u with no prompt= should be a usage error\nstderr:\n{stderr}");
     assert!(
         stderr.contains("--until") || stderr.contains("-u"),
         "error should ask for -u/--until, got:\n{stderr}"

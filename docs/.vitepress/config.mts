@@ -93,8 +93,8 @@ export default defineConfig({
       {
         text: 'AI Agents',
         items: [
-          { text: 'Agent Cookbook', link: '/AGENT_USAGE' },
-          { text: 'Onboarding Guide', link: '/AI_AGENT_GUIDE' },
+          { text: 'Guide for AI Agents', link: '/AGENT_USAGE' },
+          { text: 'Setting Up an AI Agent', link: '/AI_AGENT_GUIDE' },
         ],
       },
     ],

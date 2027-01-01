@@ -128,22 +128,18 @@ without disconnecting your interactive session.
 ### b) Single-machine, mixed human + agent
 
 ```
-# Terminal A — daemon
-tetherd -D /dev/ttyUSB0 -b 115200
-
-# Terminal B — you, watching
-tether tail | tee logs/$(date +%F).log
-
-# Terminal C — your shell for ad-hoc poking
-tether shell
+# Terminal A — you
+tether /dev/ttyUSB0
 
 # AI agent (Claude Code, Codex, etc.) running concurrently:
-tether --json run "version" --newline crlf -u "ASAD SOC => " --literal
+tether exec "version"
 ```
 
-Three sessions on one daemon. The agent's `run` blocks the writer for
-~50 ms while it sends and matches; your typing in Terminal C queues
-behind. Tail in Terminal B sees everything as it happens.
+The agent's commands join the daemon behind your terminal, and you see everything
+they do. Run `tetherd -D /dev/ttyUSB0` yourself instead if the port should stay
+available after you quit. While an `exec` or `run` is in progress other `exec`s
+and `run`s wait their turn. What you type is not held back, so wait for the
+prompt before you type.
 
 ### c) Remote daemon
 
@@ -169,17 +165,18 @@ provide `--auth-token`. The same wire protocol runs unchanged over TCP.
 |---|---|---|
 | `tether` (no args) | "I just want to type at the board." | Drops into raw-mode interactive shell. Each keystroke goes through `send`; `data` notifications stream to your stdout. Ctrl-A then Q exits. |
 | `tether tail` | "Watch what's happening, don't touch." | Read-only attach. Streams `data` notifications to stdout. Useful for logging, observation, debugging an agent's session. |
-| `tether run "<cmd>" -u "<prompt>" --literal` | "Send this command, capture the response." | Atomic transaction at the daemon: writer-lock held, captured `head_seq` before the write, matched after. Idempotent and race-free, which matters when an agent fires hundreds of these. |
+| `tether exec "<cmd>"` | "Run this command, give me the result." | One transaction at the daemon: no other `exec` or `run` can start until it is done. Returns only the command's output, and its exit status. |
 
-Three lower-level commands sit underneath:
+Lower-level commands sit underneath:
 
+- `tether run <bytes> -u <pattern>` — send, then wait for a pattern, in the same
+  kind of transaction. `exec` is built on it.
 - `tether send <bytes>` — write only, no waiting. Useful for one-shot
   control sequences (`Ctrl-C` to break a hung command, etc.).
-- `tether expect <pattern>` — wait only, no send. Rarely used directly;
-  `run` is almost always what you want.
+- `tether expect <pattern>` — wait only, no send. `run` is usually what you
+  want.
 - `tether sync` — send a `\r`, wait for the device to fall idle, return
-  the last non-empty line. Used by an agent at session start to discover
-  the prompt without hard-coding it.
+  the last non-empty line: the prompt.
 
 ## Why these specific design choices
 
@@ -219,10 +216,6 @@ Three lower-level commands sit underneath:
   passthrough; complex full-screen TUIs on the device may not render
   perfectly.
 
-- **Not a multiplexer of multiple devices.** One daemon = one serial
-  port. Run two daemons on different sockets/ports if you have two
-  boards.
-
 - **Not a recorder/replayer.** `tether tail | tee` gets you a flat log.
   Time-stamped or replayable session capture is left to whatever logging
   tooling you already use.
@@ -234,7 +227,7 @@ Three lower-level commands sit underneath:
 ## Where to go next
 
 - Need to actually invoke the tool? → [AGENT_USAGE.md](AGENT_USAGE.md)
-  is the cookbook with exit codes, JSON schema, and copy-paste recipes.
+  has the commands, exit codes and JSON fields on one page.
 - Writing a non-Rust client or curious about the wire format? →
   [PROTOCOL.md](PROTOCOL.md) is the full v1 spec.
 - Want a working example? → [`examples/`](../examples/) has five

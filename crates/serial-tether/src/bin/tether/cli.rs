@@ -2,151 +2,71 @@
 
 use clap::{Parser, Subcommand};
 
-/// Trailing footer for `tether --help`. Kept brief so the long-help output
-/// still fits a single screen on most terminals; the URLs let humans (and
-/// AI agents) follow up to the canonical docs without leaving the CLI.
-pub const HELP_FOOTER: &str = "\
-EXAMPLES:
-    tether /dev/ttyUSB0                            tio-style standalone shell
-    tether status                                  show daemon + device info
-    tether run \"version\" -u \"# \" --literal         atomic scripted RPC
-    tether -d board0 lines                         multi-device line control
-    tether -d board0 config --baud 9600            live serial config change
+/// The command list, grouped by who reaches for it. Replaces clap's flat list
+/// of every subcommand; a test checks that none is missing.
+const HELP_TEMPLATE: &str = "\
+{about}
 
-COMMANDS BY CATEGORY:
-    Interactive:    shell, tail, sync
-    Scripted RPCs:  send, expect, run, exec
-    Inspection:     status, list-devices, ports, config, agents
-    Line control:   break, dtr, rts, lines
-    Virtual port:   pty
-    Lifecycle:      reconnect, disconnect, connect
+{usage-heading} {usage}
 
-LEARN MORE:
-    Agents: run `tether agents` for a ready-to-use cookbook (no daemon needed).
-    AI-agent setup (paste-and-go AGENTS.md / CLAUDE.md block):
-        https://github.com/hulryung/serial-tether/blob/main/docs/AI_AGENT_GUIDE.md
-    Cookbook the agent itself reads (canonical command + pitfalls):
-        https://github.com/hulryung/serial-tether/blob/main/docs/AGENT_USAGE.md
-    Wire protocol spec (JSON-RPC 2.0 / NDJSON, error codes, stability):
-        https://github.com/hulryung/serial-tether/blob/main/docs/PROTOCOL.md
-    Source / issues:
-        https://github.com/hulryung/serial-tether
-";
+For people:
+  (none)        Interactive terminal; finds the daemon or the USB port itself
+  tail          Follow the output, read-only
+  status        What is connected, and who is using it
 
-/// Self-contained agent cookbook printed by `tether agents`. Kept current with
-/// the CLI so an agent can learn the tool from one local command, no network.
-pub const AGENTS_GUIDE: &str = r#"# Using `tether` (serial console for agents)
+For scripts and AI agents (add --json for structured results):
+  exec          Run a command: prints its output, exits with its status
+  log           Print what the device has output so far
+  agents        Print the one-page guide for AI agents
 
-`tether` talks to a serial device through the `tetherd` daemon. The daemon owns
-the port; you attach as a client. You don't start or manage the daemon.
+When `exec` doesn't fit (no prompt, boot menus, raw bytes):
+  run           Send, then wait for a pattern, in one step
+  send, expect  The two halves of `run`
+  sync          Press Enter and report the prompt
 
-## Rules — read first
-- ALWAYS target a device explicitly with `-d <id>`. Multi-device daemons require
-  it; without it you get an `AmbiguousDevice` error (or, on a TTY, a menu).
-- Export `TETHER_NONINTERACTIVE=1` so tether never blocks on a prompt, even if
-  your harness allocates a PTY. (Same as the `--no-interactive` flag.)
-- Prefer `exec` for shell commands: it returns just the output and the device's
-  own exit status.
+Ports and settings:
+  ports         Serial ports on the daemon's machine
+  list-devices  Devices this daemon manages
+  config        Show or change baud rate, parity, ...
+  pty           Lend the device to another tool as a virtual serial port
+  disconnect, connect, reconnect    Release, retake or reopen the port
+  shell         The interactive terminal, by name
 
-## Discover what's connected
-    tether list-devices --json      # ids, paths, connected state
-    tether status --json            # daemon + default device
+Board control:
+  reset         Reset the board through DTR/RTS
+  break, dtr, rts, lines            Drive or read single lines
 
-## Run a command and capture only its output (device at a shell prompt)
-    tether -d <id> exec "<cmd>"          # stdout = output; exit = device status
-    tether -d <id> exec "<cmd>" --json   # {output, exit_code, duration_ms}
-    # exits with the device command's status, like ssh:
-    if tether -d <id> exec "test -f /etc/os-release"; then echo yes; fi
-    # exec works on Linux shells (bash/busybox/dash) AND hush-enabled U-Boot.
-    # It defaults to --newline cr, so U-Boot works out of the box; if a device
-    # is registered shell=uboot the CR-only rule is enforced automatically.
+Options:
+{options}{after-help}";
 
-## U-Boot / bootloader consoles
-    # Easiest: register the device with shell=uboot (daemon or -D config):
-    #   tetherd -D board=/dev/ttyUSB0,shell=uboot,prompt='=> '
-    # then plain exec/run just work:
-    tether -d board exec "mdio list"
-    tether -d board run "printenv"          # -u defaults to the device prompt=
-    # NEVER send crlf to U-Boot: CR runs the line, the trailing LF repeats it
-    # (double execution). Use cr. exec on a shell=uboot device forces cr for you.
-    # A U-Boot built WITHOUT the hush parser can't run exec at all — use run:
-    tether -d board run "<cmd>" -u "=> " --newline cr
+const HELP_FOOTER: &str = "\
+Examples:
+  tether /dev/ttyUSB0              open a port and start typing (quit: Ctrl-A Q)
+  tether exec \"uname -a\"          from another terminal, at the same time
+  tether -d board1 exec \"help\"    pick a device when there are several
 
-## NuttX (NSH) consoles
-    # Register the device with shell=nsh, or exec times out: NSH's line limit
-    # (64-80 chars) is too short for the default wrapper.
-    #   tetherd -D board=/dev/ttyACM0,shell=nsh     # prompt='nsh> ', newline=cr
-    tether -d board exec "uname -a"         # NSH reports status as 0 or 1 only
+`tether <command> --help` has the details. Guides and reference:
+  https://github.com/hulryung/serial-tether/tree/main/docs";
 
-## Raw / non-shell console (no shell at all)
-    tether -d <id> run "<cmd>" -u "<prompt-regex>" --newline cr --json
-    tether -d <id> send "<bytes>" --newline cr
-    tether -d <id> expect "<pattern>" --timeout-ms 5000
-
-## Observe live output
-    tether -d <id> tail                 # follow, like tail -f (Ctrl-C to stop)
-    tether -d <id> tail --from start    # replay what's buffered, then follow
-
-## Exit codes
-    0 ok   2 protocol   3 connection   4 disconnected   5 buffer-overflow
-    6 lock-contention   7 unauthorized   8 exec-ran-but-no-numeric-status
-    124 timeout
-    (exec additionally passes through the device command's own exit status;
-     exit 8 / exit_code:null means the command ran but the shell isn't POSIX —
-     see docs/EXEC_NONPOSIX_SHELLS.md)
-
-## Remote daemon (over TCP)
-    export TETHER_AUTH_TOKEN=<token>
-    tether -s tcp://<host>:5557 -d <id> exec "<cmd>"
-
-## Hand the port to a non-tether tool (virtual serial port)
-    tether -d <id> pty -- <tool> {}          # private virtual port; {} = its path (also $TETHER_PTY);
-                                             # port lives exactly as long as <tool>; exit code passes through
-    tether -d <id> pty --link /tmp/my.pty    # or: print the path on stdout (flushed, after ready), run until killed
-    tether -d <id> pty --read-only           # observation-only port
-    tether -d <id> pty --lock -- <flasher> {}   # exclusive: other sessions' writes fail with lock_contention
-Rules: one tool per virtual port (simultaneous readers split the byte stream);
-baud set by the tool on the virtual port is a no-op (real rate = daemon config);
-DTR/RTS can't traverse a PTY — reset the board first with
-`tether -d <id> reset --esp32`, and restart it afterwards with `--esp32-run`.
-
-## Pitfalls
-- No `-d` on a multi-device daemon → error. Always pass `-d <id>`.
-- Don't pass a raw /dev path in scripts (`tether /dev/...`): it spawns or
-  redirects a daemon. Use `-d <id>` against the shared daemon instead.
-- `exec` needs a shell (Linux shell or hush-enabled U-Boot). For a truly raw
-  console (`shell=none`) exec refuses immediately — use run/send/expect.
-- NEVER `--newline crlf` toward U-Boot — it double-executes every command.
-  Use `cr` (or register the device `shell=uboot`, which enforces it).
-- `run` exits 0 whenever its pattern matched, even if the command failed or
-  doesn't exist. Use `exec` to get the command's status.
-- `--timeout-ms` starts when the command is sent. Waiting for another client's
-  `run`/`exec`/`lock` to finish comes on top (`--preempt fail` = don't wait).
-- exit_code null (JSON) / exit 8: the command ran but the shell reported no
-  numeric status — usually a non-POSIX console. See docs/EXEC_NONPOSIX_SHELLS.md.
-- `output` (in --json) is decoded UTF-8 with ANSI/echo stripped — use it, not `before`.
-"#;
+/// Printed by `tether agents`. `docs/AGENT_USAGE.md` is the same text; a test
+/// keeps the two identical.
+pub const AGENTS_GUIDE: &str = include_str!("agent_guide.md");
 
 #[derive(Parser, Debug)]
 #[command(
     name = "tether",
     version,
     about = "tether — share any serial port with humans, scripts, and AI agents",
-    long_about = "tether — share any serial port with humans, scripts, and AI agents.\n\n\
-                  Most people never need to think about the daemon/client split:\n  \
-                  tether /dev/ttyUSB0          tio-style — auto-spawn private daemon, drop to shell\n  \
-                  tether                       attach to /tmp/tetherd.sock (long-lived daemon)\n  \
-                  tether status                inspect daemon + device(s)\n\n\
-                  Pass <PATH> as the first arg (or `-D <PATH>`) to run in standalone mode\n\
-                  for a single throwaway session.",
-    after_long_help = HELP_FOOTER
+    help_template = HELP_TEMPLATE,
+    after_help = HELP_FOOTER
 )]
 pub struct Cli {
-    /// Daemon endpoint. Either a UDS path (e.g. /tmp/tetherd.sock) or
-    /// `tcp://host:port` / `tcp:host:port` for a remote daemon.
+    /// Daemon to use: a socket path, or tcp://HOST:PORT.
     ///
     /// Default: `/tmp/tetherd.sock`, or `/tmp/tetherd-<NAME>.sock` if
-    /// `--name` is set.
+    /// `--name` is set; if nothing listens there, the only other daemon
+    /// running on this machine (such as the one behind an open
+    /// `tether /dev/ttyUSB0`). `TETHER_SOCKET` sets it for a whole session.
     #[arg(short = 's', long, global = true, conflicts_with = "name", help_heading = "Endpoint")]
     pub socket: Option<String>,
 
@@ -157,14 +77,17 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME", help_heading = "Endpoint")]
     pub name: Option<String>,
 
-    /// Target device id within the daemon. Required when the daemon serves
-    /// more than one device (otherwise the daemon answers `AmbiguousDevice`).
-    /// Single-device daemons may omit this — it falls through to the only
-    /// device. Distinct from `--name` (which selects which *daemon*).
+    /// Device to use; needed only if the daemon manages several.
+    ///
+    /// `tether list-devices` shows the ids. Distinct from `--name` (which selects which *daemon*).
+    /// `TETHER_DEVICE` sets it for a whole session.
     #[arg(short = 'd', long, global = true, value_name = "ID", help_heading = "Device target")]
     pub device_id: Option<String>,
 
-    /// Emit raw JSON output instead of human-readable form.
+    /// Print JSON instead of text.
+    ///
+    /// If tether itself fails, that is an object with an `error` field. Never
+    /// prompts.
     #[arg(long, global = true, help_heading = "Output")]
     pub json: bool,
 
@@ -175,19 +98,22 @@ pub struct Cli {
     #[arg(long, global = true, help_heading = "Output")]
     pub auto_reconnect: bool,
 
-    /// Never prompt: disable the interactive port / device pickers and fail
-    /// with the usual error instead. For agents and automation that may run
-    /// under a PTY. Setting `TETHER_NONINTERACTIVE=1` does the same.
+    /// Never ask which port or device; fail instead.
+    ///
+    /// `exec`, `run`, `send`, `expect`, `log` and anything with `--json` never
+    /// ask anyway. Setting `TETHER_NONINTERACTIVE=1` does the same.
     #[arg(long, global = true, help_heading = "Output")]
     pub no_interactive: bool,
 
-    /// Auth token for TCP transport (alternative to TETHER_AUTH_TOKEN env var).
-    #[arg(long, global = true, env = "TETHER_AUTH_TOKEN", help_heading = "TCP auth")]
+    /// Auth token for a tcp:// daemon.
+    #[arg(long, global = true, env = "TETHER_AUTH_TOKEN", hide_env_values = true, help_heading = "TCP auth")]
     pub auth_token: Option<String>,
 
-    /// Standalone mode: also start a private `tetherd` for this device,
-    /// run the requested command (or shell), then shut the daemon down
-    /// when the client exits. Same UX as `tio /dev/ttyUSB0`.
+    /// Open this port for the duration of the command.
+    ///
+    /// Starts a private `tetherd`, runs the command (or shell), then shuts the
+    /// daemon down. `tether /dev/ttyUSB0` is short for `-D /dev/ttyUSB0`. If a
+    /// daemon already has the port, that one is used instead.
     /// Cannot be combined with `-s tcp://...` or an explicit `-s` socket.
     ///
     /// Accepts the same inline settings as `tetherd -D`, including console
@@ -196,13 +122,12 @@ pub struct Cli {
     #[arg(short = 'D', long, global = true, value_name = "DEVICE", help_heading = "Standalone mode")]
     pub device: Option<String>,
 
-    /// Baud rate for standalone mode (only used when `-D` is given).
-    /// Not `global` so the `config` subcommand can have its own optional
-    /// `--baud` flag for `set_device`.
+    /// Baud rate for a port opened with `-D`.
+    // Not `global`, so that `config` can have a `--baud` of its own.
     #[arg(short = 'b', long, default_value_t = 115200, help_heading = "Standalone mode")]
     pub baud: u32,
 
-    /// Also expose the embedded daemon over TCP while you're in standalone mode.
+    /// With `-D`: also let other machines connect.
     ///
     /// Lets a remote client (e.g. an AI agent in a Lima VM) attach to the
     /// same device for the duration of your local session. Bare `--tcp`
@@ -261,6 +186,23 @@ pub enum Cmd {
         #[arg(long, default_value = "now", value_parser = ["now", "start"])]
         from: String,
     },
+    /// Print what the device has output so far, and exit.
+    ///
+    /// Reads the daemon's buffer (64 KiB by default), so it also shows what
+    /// came before you looked: a boot log, a crash. Never touches the device.
+    /// `tail` is the one that keeps following.
+    Log {
+        /// Only the last N lines [default: 100, or all with --from-seq].
+        #[arg(short = 'n', long)]
+        lines: Option<usize>,
+        /// Only output after this position: `end_seq` from an earlier `--json`
+        /// result, or `sent_at_seq` from `send`.
+        #[arg(long, value_name = "SEQ")]
+        from_seq: Option<u64>,
+        /// At most this much; older output is dropped first.
+        #[arg(long, default_value_t = 65536)]
+        max_output_bytes: u64,
+    },
     /// Send CR and wait until the device goes idle; print the last line as a
     /// prompt candidate.
     Sync {
@@ -300,6 +242,11 @@ pub enum Cmd {
         /// Cap the captured pre-match output; keep only the last N bytes.
         #[arg(long, default_value_t = 8192)]
         max_output_bytes: u64,
+        /// Search from this position instead of from now. Pass the
+        /// `sent_at_seq` that `send` printed, or a reply that arrives before
+        /// `expect` starts is missed.
+        #[arg(long, value_name = "SEQ")]
+        from_seq: Option<u64>,
     },
     /// Atomic send + expect executed on the server (holds the writer lock).
     ///
@@ -311,9 +258,8 @@ pub enum Cmd {
         data: String,
         /// Pattern that ends the wait (regex by default; see --literal).
         ///
-        /// Optional when the target device has a `prompt=` configured (see
-        /// `-D`/daemon device config): that prompt regex is used as the
-        /// default. Without either, `run` errors asking for `-u`.
+        /// Leave it out to run a command at the prompt: it defaults to the
+        /// device's `prompt=`, or to the prompt the console is sitting at.
         #[arg(short = 'u', long)]
         until: Option<String>,
         /// Give up waiting for --until after this many ms.
@@ -339,28 +285,25 @@ pub enum Cmd {
         #[arg(long, default_value = "queue", value_parser = ["queue", "fail", "force"])]
         preempt: String,
         /// Append a line terminator to the data before sending.
-        /// Most embedded shells (U-Boot, busybox, Linux login) want `crlf`,
-        /// `lf`, or (U-Boot) `cr`. Defaults to the device's configured
-        /// `newline=`, else `none`. Never use `crlf` toward U-Boot — its CLI
-        /// double-executes (CR runs the line, the trailing LF repeats it).
+        /// Defaults to the device's `newline=`; else `cr` without `-u`, and
+        /// `none` with it. Consoles want `cr`. Never use `crlf` toward U-Boot:
+        /// CR runs the line, and the trailing LF runs it again.
         #[arg(long, value_parser = ["none", "lf", "cr", "crlf"])]
         newline: Option<String>,
     },
-    /// Run a shell command on the device and capture just its output.
+    /// Run a command on the device: prints its output, exits with its status.
     ///
-    /// Wraps `<data>` so the device shell brackets the output with unique
-    /// markers and reports the command's exit status, then returns only the
-    /// bytes the command produced — no prompt-parsing or BEGIN/END scaffolding
-    /// on your side, and the echoed command line is dropped even when the
-    /// device terminal wraps it. The captured output goes to stdout; `tether
-    /// exec` then exits with the *device command's* status, like `ssh`. Pair
-    /// with `--json` to get `{output, exit_code, duration_ms}`.
+    /// Like `ssh host cmd`. The prompt and the echoed command are not part of
+    /// the output. Works at a Linux shell, U-Boot, NuttX, and consoles that
+    /// only have a prompt (ESP-IDF, Zephyr, monitors); the kind is recognised
+    /// from the device's output, or set with `shell=` on the daemon.
     ///
-    /// Assumes a POSIX-ish shell on the device (busybox, dash, bash, U-Boot
-    /// hush) sitting at a prompt. For NuttX, register the device `shell=nsh`. Not for raw/non-shell consoles — use
-    /// `send` + `expect` / `run` there.
+    /// Exits 8 if the console has no exit status to report: the command ran
+    /// and the output is complete, but whether it worked is for you to read.
+    /// With `--json`: `{output, exit_code, duration_ms, truncated}`, where
+    /// `exit_code` is then null.
     Exec {
-        /// The command line to run on the device shell.
+        /// The command line to run.
         data: String,
         /// Give up if the command hasn't finished after this many ms.
         ///
@@ -591,8 +534,36 @@ pub fn rewrite_argv_for_path_shorthand(args: &mut Vec<String>) {
     args.insert(1, "-D".to_string());
 }
 
-/// Commands that don't target a specific device (so the multi-device picker
-/// shouldn't fire for them).
+/// Commands for scripts and agents: never stop to ask which device.
+pub fn is_scripted(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Exec { .. } | Cmd::Run { .. } | Cmd::Send { .. } | Cmd::Expect { .. } | Cmd::Log { .. }
+    )
+}
+
+/// Commands whose stdout is a stream, not one result.
+pub fn is_stream(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Shell { .. } | Cmd::Tail { .. } | Cmd::Pty { .. })
+}
+
+/// The subcommand's name, for the session list in `status`.
+pub fn command_name(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::Shell { .. } => "shell",
+        Cmd::Tail { .. } => "tail",
+        Cmd::Log { .. } => "log",
+        Cmd::Sync { .. } => "sync",
+        Cmd::Send { .. } => "send",
+        Cmd::Expect { .. } => "expect",
+        Cmd::Run { .. } => "run",
+        Cmd::Exec { .. } => "exec",
+        _ => "client",
+    }
+}
+
+/// False for commands that don't target a specific device (so the multi-device
+/// picker shouldn't fire for them).
 pub fn command_needs_device(cmd: &Cmd) -> bool {
     !matches!(cmd, Cmd::Status | Cmd::ListDevices | Cmd::Ports | Cmd::Agents)
 }
@@ -609,5 +580,24 @@ mod tests {
         assert!(!command_needs_device(&Cmd::Agents));
         assert!(command_needs_device(&Cmd::Tail { from: "now".into() }));
         assert!(command_needs_device(&Cmd::Lines));
+    }
+
+    #[test]
+    fn help_lists_every_subcommand() {
+        use clap::CommandFactory;
+        let list = HELP_TEMPLATE.split("Options:").next().unwrap();
+        let words: Vec<&str> = list.split([' ', ',', '\n']).collect();
+        for c in Cli::command().get_subcommands() {
+            assert!(words.contains(&c.get_name()), "`{}` is missing from --help", c.get_name());
+        }
+    }
+
+    #[test]
+    fn published_agent_guide_matches_the_built_in_one() {
+        // Absent when the crate is built on its own, outside the repository.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/AGENT_USAGE.md");
+        if let Ok(doc) = std::fs::read_to_string(path) {
+            assert!(doc == AGENTS_GUIDE, "copy src/bin/tether/agent_guide.md to docs/AGENT_USAGE.md");
+        }
     }
 }

@@ -1,8 +1,10 @@
 # `exec` on non-POSIX consoles (U-Boot): failure analysis & fix guide
 
-Status: guidance for implementation. Everything below marked **[HW-verified]**
-was reproduced on real hardware (TOPST AI M.2, TCC750x, U-Boot 2022.01 with
-hush parser) on 2026-07-02 via a live tether session.
+How `exec` works on each kind of console, and the analysis behind it. You don't
+need this to use `exec`. Sections 1–4 are the original U-Boot analysis, since
+implemented; items marked **[HW-verified]** were reproduced on real hardware
+(TOPST AI M.2, TCC750x, U-Boot 2022.01 with hush parser) on 2026-07-02. Sections 5
+and 6 cover NuttX, plain prompts and how the console is recognised.
 
 ## 1. Why the marker wrapper exists — keep it
 
@@ -166,7 +168,6 @@ models a POSIX shell. Add a fake-U-Boot personality:
   without it, as long as `--newline cr`); until then:
   `tether -d <id> run "<cmd>" -u "=> $" --newline cr`.
 - Never `--newline crlf` toward U-Boot (double execution).
-- Update `tether agents` cookbook + AGENT_USAGE.md accordingly once implemented.
 
 ## 5. NuttX (NSH)
 
@@ -189,7 +190,7 @@ independent reasons:
    literally; only a standalone `$?` argument is expanded. Raising the line
    limit alone would therefore still give an unknown status.
 
-With `shell=nsh`, `exec` sends the command unwrapped and the status request as a
+On NSH, `exec` sends the command unwrapped and the status request as a
 second, short line in the same write:
 
 ```
@@ -207,4 +208,19 @@ Limits:
 - NSH only reports 0 or 1, not the program's own exit code.
 - The status line is already queued while `<cmd>` runs, so a command that reads
   the console would consume it. Use `send`/`expect` for those.
-- A custom `CONFIG_NSH_PROMPT_STRING` needs a matching `prompt=`.
+- A custom `CONFIG_NSH_PROMPT_STRING` needs `shell=nsh` and a matching `prompt=`.
+
+## 6. Recognising the console, and plain prompts
+
+Without `shell=`, the daemon looks at the last 4 KB the device printed, and sends
+nothing to find out. A prompt `nsh> ` means NuttX, one ending in `=> ` means
+U-Boot, and a short last line ending in `>`, `#` or `$` is kept as the prompt. The result is
+`detected_shell` / `detected_prompt` in `list-devices --json`, and the `console:`
+line of `tether status`. If the device has printed nothing at all yet, the client
+presses Enter once.
+
+A console that only has a prompt (ESP-IDF's `esp32> `, Zephyr's `uart:~$ `, or
+`shell=none` with `prompt=`) gets the bare command, and `exec` waits for the same
+prompt at the start of a line. There is no status to ask for, so the result is
+`exit_code: null` and exit code 8. Output that itself contains the prompt at the
+start of a line ends the command early.

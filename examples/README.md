@@ -1,9 +1,9 @@
 # Examples
 
-Real-world automation scripts an AI agent can read, copy, and adapt. Each
-example follows the canonical pattern from [docs/AGENT_USAGE.md](../docs/AGENT_USAGE.md): one
-`tether sync` to detect the prompt, then `tether run` per command with that
-prompt as the anchor.
+Automation scripts to read, copy, and adapt. They show the low-level way: one
+`tether sync` to detect the prompt, then `tether run` per command with that prompt
+as the anchor. For most jobs `tether exec "<command>"` is simpler; see
+[the agent guide](../docs/AGENT_USAGE.md).
 
 | File | What it does |
 |---|---|

@@ -21,6 +21,98 @@ pub fn print_json_or_pairs(v: &Value, force_json: bool) {
     }
 }
 
+/// Result of `log`: the last `lines` lines of `before`.
+pub fn print_log(v: &Value, lines: Option<usize>, missed: bool, force_json: bool) {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(v["before"].as_str().unwrap_or(""))
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let out = last_lines(&text, lines.unwrap_or(usize::MAX));
+    if force_json {
+        let v = json!({
+            "output": out,
+            "end_seq": v["end_seq"],
+            "truncated": missed || v["truncated"] == json!(true) || out.len() < text.len(),
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return;
+    }
+    print!("{out}");
+    if !out.is_empty() && !out.ends_with('\n') {
+        println!();
+    }
+}
+
+fn last_lines(text: &str, n: usize) -> &str {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let start = match n.checked_sub(1) {
+        None => text.len(),
+        Some(skip) => body.rmatch_indices('\n').nth(skip).map_or(0, |(i, _)| i + 1),
+    };
+    &text[start..]
+}
+
+/// `status` for people: one block per device. With `-d`, only that device.
+pub fn print_status(v: &Value, only: Option<&str>, force_json: bool) {
+    let Some(rows) = v["devices"].as_array().filter(|_| !force_json) else {
+        print_json_or_pairs(v, force_json);
+        return;
+    };
+    let text = |v: &Value| v.as_str().unwrap_or("?").to_string();
+    let mut rows: Vec<&Value> =
+        rows.iter().filter(|r| only.is_none_or(|d| r["id"] == d)).collect();
+    rows.sort_by_key(|r| (r["id"] != v["default_device"], text(&r["id"])));
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let d = &row["device"];
+        let state = match (d["connected"] == json!(true), row["explicitly_disconnected"] == json!(true)) {
+            (_, true) => "released (`tether connect` takes it back)",
+            (true, _) => "connected",
+            _ => "disconnected",
+        };
+        println!("device:   {}  ({state})", text(&row["id"]));
+        println!("port:     {}  {} baud  {}", text(&d["path"]), d["baud"], framing(d));
+        println!("console:  {}", console(d));
+        let sessions = row["sessions"].as_array().cloned().unwrap_or_default();
+        let name = |s: &Value| s["label"].as_str().unwrap_or("unnamed client").to_string();
+        let holder = &row["lock"]["holder_session_id"];
+        if !holder.is_null() {
+            let who = sessions.iter().find(|s| &s["id"] == holder).map(name);
+            println!("in use:   by {}", who.unwrap_or_else(|| "a client".into()));
+        }
+        let names: Vec<String> = sessions.iter().map(name).collect();
+        let names = if names.is_empty() { "none".into() } else { names.join(", ") };
+        println!("clients:  {names}");
+    }
+}
+
+/// `8N1 flow=none`
+fn framing(d: &Value) -> String {
+    let parity = d["parity"].as_str().and_then(|p| p.chars().next()).unwrap_or('?');
+    format!(
+        "{}{}{} flow={}",
+        d["data_bits"],
+        parity.to_ascii_uppercase(),
+        d["stop_bits"],
+        d["flow_control"].as_str().unwrap_or("none")
+    )
+}
+
+fn console(d: &Value) -> String {
+    let mut s = match (d["detected_shell"].as_str(), d["shell"].as_str()) {
+        (Some(found), _) => format!("{found} (recognised)"),
+        (None, shell) => shell.unwrap_or("posix").to_string(),
+    };
+    for (key, label) in [("prompt", "prompt"), ("detected_prompt", "at prompt"), ("newline", "newline")] {
+        if let Some(x) = d[key].as_str() {
+            s.push_str(&format!(", {label} {x:?}"));
+        }
+    }
+    s
+}
+
 pub fn print_match_result(v: &Value, force_json: bool) {
     if force_json {
         // Add a decoded `output` field so an LLM can use it directly.
@@ -231,5 +323,19 @@ pub fn val_compact(v: &Value) -> String {
         serde_json::to_string(v).unwrap_or_default()
     } else {
         v.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_lines_counts_an_unfinished_line() {
+        assert_eq!(last_lines("a\r\nb\r\nc\r\n", 2), "b\r\nc\r\n");
+        assert_eq!(last_lines("a\nb\nnsh> ", 2), "b\nnsh> ");
+        assert_eq!(last_lines("a\nb", 9), "a\nb");
+        assert_eq!(last_lines("a\nb", 0), "");
+        assert_eq!(last_lines("", 3), "");
     }
 }

@@ -8,6 +8,88 @@ use serde_json::{json, Value};
 use crate::output::apply_newline;
 use crate::rpc::Personality;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramingKind {
+    /// Begin/end markers on one line; needs `echo`, `;` and `$?`.
+    Posix,
+    /// A marker line after the command, for NuttX.
+    Nsh,
+    /// No shell: the prompt ends the output, and there is no status.
+    Prompt,
+}
+
+/// How one `exec` goes over the wire.
+pub struct Framing {
+    pub kind: FramingKind,
+    /// What to send, without the final line terminator.
+    pub send: String,
+    /// Regex that ends the output.
+    pub until: String,
+    marker: String,
+    cmd: String,
+    /// Regex for the prompt (`Nsh` only).
+    prompt: String,
+}
+
+impl Framing {
+    /// `Err` when the console is known to have no shell and no prompt either.
+    pub fn choose(cmd: &str, p: &Personality, newline: &str) -> Result<Self, ()> {
+        let kind = match p.shell.as_str() {
+            "nsh" => FramingKind::Nsh,
+            "none" if p.prompt.is_some() => FramingKind::Prompt,
+            "none" => return Err(()),
+            _ if p.at_plain_prompt() => FramingKind::Prompt,
+            _ => FramingKind::Posix,
+        };
+        let prompt = p.prompt_regex().unwrap_or_default();
+        let (send, until, marker) = match kind {
+            FramingKind::Posix => wrap_exec_command(cmd),
+            FramingKind::Nsh => wrap_exec_command_nsh(cmd, newline),
+            FramingKind::Prompt => (cmd.to_string(), prompt.clone(), String::new()),
+        };
+        Ok(Self { kind, send, until, marker, cmd: cmd.to_string(), prompt })
+    }
+
+    /// Print a finished `exec`; returns the device's status if it has one.
+    pub fn print_result(&self, mut v: Value, force_json: bool) -> Option<u8> {
+        match self.kind {
+            FramingKind::Posix => {}
+            FramingKind::Nsh => extract_nsh_output(&mut v, &self.cmd, &self.marker, &self.prompt),
+            FramingKind::Prompt => v["match"] = json!(""),
+        }
+        print_exec_result(&v, &self.marker, force_json)
+    }
+
+    /// The command's own output in what arrived before a timeout.
+    pub fn partial_output(&self, printed: &str) -> String {
+        match self.kind {
+            FramingKind::Posix => match after_marker_line(printed, &self.marker) {
+                // Not even the begin marker: at most our own line, echoed.
+                out if out.len() == printed.len() => printed
+                    .split_inclusive('\n')
+                    .filter(|l| !l.contains(&self.send))
+                    .collect(),
+                out => out.to_string(),
+            },
+            FramingKind::Nsh => {
+                nsh_output(printed, &self.cmd, &self.marker, &self.prompt, false).to_string()
+            }
+            FramingKind::Prompt => printed.to_string(),
+        }
+    }
+}
+
+/// What follows the line with the (evaluated) begin marker, or everything if
+/// the marker isn't there. Drops the echoed command, even if the device
+/// terminal wrapped it over several lines.
+fn after_marker_line<'a>(raw: &'a str, marker: &str) -> &'a str {
+    if marker.is_empty() {
+        return raw;
+    }
+    let Some(pos) = raw.find(marker) else { return raw };
+    raw[pos..].split_once('\n').map_or("", |(_, rest)| rest)
+}
+
 /// Wrap a user command so the device shell brackets its output with two unique
 /// markers and reports the command's exit status. Returns `(wrapped_command,
 /// end_regex, begin_marker)`.
@@ -65,23 +147,38 @@ pub fn wrap_exec_command_nsh(cmd: &str, newline: &str) -> (String, String, Strin
 
 /// Reduce the `before` of an NSH `exec` to the command's own output, and
 /// rewrite `match` to the `marker=status` form `print_exec_result` parses.
-/// On the wire it looks like:
+fn extract_nsh_output(v: &mut Value, cmd: &str, marker: &str, prompt: &str) {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let raw = b64.decode(v["before"].as_str().unwrap_or("")).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw);
+    let out = nsh_output(&raw, cmd, marker, prompt, v["truncated"] == json!(true));
+    let status = v["match"]
+        .as_str()
+        .and_then(|m| m.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    v["before"] = json!(b64.encode(out));
+    v["match"] = json!(format!("{marker}={status}"));
+}
+
+/// The command's own output in an NSH `exec`, which looks like this:
 ///
 /// ```text
 /// <cmd>\r\n<output>nsh> ESC[Kecho <marker> $?\r\n
 /// ```
-pub fn extract_nsh_output(v: &mut Value, cmd: &str, marker: &str, prompt: Option<&str>) {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let before = v.get("before").and_then(|s| s.as_str()).unwrap_or("");
-    let raw = b64.decode(before).unwrap_or_default();
-    let raw = String::from_utf8_lossy(&raw);
-    let mut out: &str = &raw;
+fn nsh_output<'a>(
+    raw: &'a str,
+    cmd: &str,
+    marker: &str,
+    prompt: &str,
+    truncated: bool,
+) -> &'a str {
+    let mut out = raw;
 
     // Tail: the typed status line, then the prompt it was typed at.
     if let Some(pos) = out.rfind(&format!("echo {marker}")) {
         out = &out[..pos];
         out = out.strip_suffix("\x1b[K").unwrap_or(out);
-        let prompt = prompt.unwrap_or("nsh> ");
         if let Ok(re) = regex::Regex::new(&format!(r"(?:{prompt})\s*\z")) {
             if let Some(m) = re.find(out) {
                 out = &out[..m.start()];
@@ -90,7 +187,6 @@ pub fn extract_nsh_output(v: &mut Value, cmd: &str, marker: &str, prompt: Option
     }
     // Head: everything through the echoed command line. When the daemon
     // truncated the output, the echo is already gone.
-    let truncated = v.get("truncated").and_then(|b| b.as_bool()).unwrap_or(false);
     if !truncated {
         let mut end = 0;
         for line in out.split_inclusive('\n') {
@@ -102,14 +198,7 @@ pub fn extract_nsh_output(v: &mut Value, cmd: &str, marker: &str, prompt: Option
         }
     }
 
-    let status = v
-        .get("match")
-        .and_then(|s| s.as_str())
-        .and_then(|m| m.split_whitespace().nth(1))
-        .unwrap_or("")
-        .to_string();
-    v["before"] = json!(b64.encode(out));
-    v["match"] = json!(format!("{marker}={status}"));
+    out
 }
 
 /// Print an `exec` result and return the device-side exit code, or `None` when
@@ -127,16 +216,7 @@ pub fn print_exec_result(v: &Value, begin_marker: &str, force_json: bool) -> Opt
         .decode(before_b64)
         .unwrap_or_default();
     let raw = String::from_utf8_lossy(&bytes);
-    // Keep only what follows the begin marker's line; this drops the echoed
-    // command (even if the device terminal wrapped it across several lines).
-    let output = match raw.find(begin_marker) {
-        Some(pos) => {
-            let rest = &raw[pos + begin_marker.len()..];
-            let from = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
-            rest[from..].to_string()
-        }
-        None => raw.to_string(),
-    };
+    let output = after_marker_line(&raw, begin_marker);
     // match_text looks like `TETHEREXECEND<tag>=<status>`; pull the trailing
     // token and parse it as an integer. A non-numeric token (a shell that
     // didn't expand `$?`) is an *unknown* status — never silently 0.
@@ -194,71 +274,50 @@ pub fn print_exec_result(v: &Value, begin_marker: &str, force_json: bool) -> Opt
     exit_code
 }
 
-/// Print the most useful one-line diagnosis for an `exec` timeout, chosen from
-/// what (if anything) reached the pre-match buffer. Ordered most-specific
-/// first, so an agent gets an actionable next step instead of the misleading
-/// "no end-marker seen" when the marker actually printed. `begin_marker` is
-/// `TETHEREXECBEG<tag>`, from which the end-marker prefix is derived.
+/// Why an `exec` got no end marker, and what to do about it. Judged by what the
+/// device did print, most specific reason first.
 pub fn exec_timeout_hint(
     timeout_ms: u32,
-    buffered: Option<&str>,
-    begin_marker: &str,
+    printed: &str,
+    framing: &Framing,
     personality: &Personality,
     dflag: &str,
     cmd: &str,
-) {
-    let tag = begin_marker.strip_prefix("TETHEREXECBEG").unwrap_or("");
-    let end_prefix = format!("TETHEREXECEND{tag}=");
-    let buf = buffered.unwrap_or("");
-
-    // The end marker printed but its status token never parsed (e.g. the shell
-    // left `$?` literal, or the value was empty). The command ran; the shell
-    // just isn't POSIX. Say so instead of blaming a missing prompt.
-    if !tag.is_empty() && buf.contains(&end_prefix) {
-        eprintln!(
-            "tether: exec: the end marker was seen but the device shell did not report \
-             a numeric status (non-POSIX console?) — see docs/EXEC_NONPOSIX_SHELLS.md"
+) -> String {
+    let head = format!("exec timed out after {timeout_ms}ms");
+    // `TETHEREXECEND<tag>=` arrived, but without a status after it.
+    let end_marker = framing.marker.replace("TETHEREXECBEG", "TETHEREXECEND") + "=";
+    if framing.kind == FramingKind::Posix && printed.contains(&end_marker) {
+        return format!(
+            "{head}: the command ran, but the device shell did not report a numeric status \
+             (non-POSIX console?). See docs/EXEC_NONPOSIX_SHELLS.md"
         );
-        return;
     }
-    // Classic non-hush U-Boot / raw-console symptom.
-    if buf.contains("Unknown command") {
-        eprintln!(
-            "tether: exec timed out after {timeout_ms}ms — the device looks like a U-Boot / \
-             raw console (saw \"Unknown command\").\n  \
-             Try: tether{dflag} run \"{cmd}\" -u \"=> \" --newline cr\n  \
-             or set `shell=uboot` on the device (see -D / daemon config). \
+    let looks_like_nsh = printed.contains("nsh> ") || printed.contains("nsh: ");
+    if framing.kind == FramingKind::Posix && looks_like_nsh {
+        return format!(
+            "{head}: this is a NuttX shell (NSH), which wasn't known until now. Run the command \
+             again: tether recognises the console from here on. To fix it for good, start the \
+             daemon with `shell=nsh` on this device."
+        );
+    }
+    if printed.contains("Unknown command") || personality.shell == "uboot" {
+        return format!(
+            "{head}: this looks like U-Boot without the hush parser, which `exec` needs.\n  \
+             Use: tether{dflag} run \"{cmd}\" -u \"=> \" --newline cr\n  \
              See docs/EXEC_NONPOSIX_SHELLS.md"
         );
-        return;
     }
-    // NuttX registered as (or defaulted to) a POSIX shell: NSH cut the wrapper
-    // at its line limit.
-    if personality.shell != "nsh" && (buf.contains("nsh> ") || buf.contains("nsh: ")) {
-        eprintln!(
-            "tether: exec timed out after {timeout_ms}ms — the device looks like a NuttX shell \
-             (NSH), whose line limit is too short for exec's default wrapper.\n  \
-             Set `shell=nsh` on the device (see -D / daemon config), or use: \
-             tether{dflag} run \"{cmd}\" -u \"nsh> \" --newline cr"
+    if printed.trim().is_empty() {
+        return format!(
+            "{head}: the device printed nothing. It may be off, hung, or at another baud rate \
+             (`tether{dflag} config`)."
         );
-        return;
     }
-    // Configured U-Boot but still no marker: most likely a U-Boot built without
-    // the hush parser, which can't run `exec` at all.
-    if personality.shell == "uboot" {
-        eprintln!(
-            "tether: exec timed out after {timeout_ms}ms on a shell=uboot device — no end \
-             marker seen. A U-Boot built without the hush parser can't run `exec`; fall back to \
-             tether{dflag} run \"{cmd}\" -u \"=> \" --newline cr. See docs/EXEC_NONPOSIX_SHELLS.md"
-        );
-        return;
-    }
-    // Generic fallback.
-    eprintln!(
-        "tether: exec timed out after {timeout_ms}ms — no end-marker seen. \
-         Is the device at a shell prompt? (exec needs a POSIX-ish shell; for raw consoles use \
-         `run`/`send`/`expect`, or set `shell=` on the device — see docs/EXEC_NONPOSIX_SHELLS.md.)"
-    );
+    format!(
+        "{head}: the command is still running, or the device is not at a shell prompt. \
+         Raise --timeout-ms, or look at the console with `tether{dflag} log`."
+    )
 }
 
 #[cfg(test)]

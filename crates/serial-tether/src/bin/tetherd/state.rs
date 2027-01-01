@@ -77,6 +77,9 @@ impl DeviceEventKind {
 pub struct ConsolePersonality {
     /// `"posix"` | `"uboot"` | `"nsh"` | `"none"`. Validated at `-D` parse time.
     pub shell: String,
+    /// Whether the operator set `shell=`. If not, `shell` is just the default
+    /// and what the device prints may say otherwise.
+    pub shell_configured: bool,
     /// Default `-u` prompt regex for `run` / `sync`; `None` if unset. `nsh`
     /// defaults this to `"nsh> "`.
     pub prompt: Option<String>,
@@ -89,6 +92,7 @@ impl Default for ConsolePersonality {
     fn default() -> Self {
         Self {
             shell: "posix".into(),
+            shell_configured: false,
             prompt: None,
             newline: None,
         }
@@ -184,9 +188,12 @@ impl DaemonState {
                 .expect("default device always present in devices map")
                 .clone());
         }
+        let mut ids: Vec<&str> = self.devices.keys().map(String::as_str).collect();
+        ids.sort_unstable();
         Err(ProtocolError::new(ErrorCode::AmbiguousDevice).with_message(format!(
-            "daemon serves {} devices; pass device_id to select one",
-            self.devices.len()
+            "daemon serves {} devices ({}); pass device_id to select one",
+            ids.len(),
+            ids.join(", ")
         )))
     }
 

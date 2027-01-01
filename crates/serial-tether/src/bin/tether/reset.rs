@@ -75,7 +75,7 @@ pub async fn run_reset_sequence<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let steps = parse_reset_steps(spec).map_err(|e| CliError::Connection(format!("tether reset: {e}")))?;
+    let steps = parse_reset_steps(spec).map_err(|e| CliError::Usage(format!("reset: {e}")))?;
     let p = DriveLinesParams { device_id: device_id.map(Into::into), steps };
     match call(framed, next_id, "drive_lines", serde_json::to_value(p).unwrap()).await {
         Ok(_) => Ok(()),

@@ -92,23 +92,15 @@ tether --json list-devices     # see every id
 tether -d board0 exec "..."    # target one explicitly
 ```
 
-In an interactive terminal (not `TETHER_NONINTERACTIVE=1`, not a script), a
-few commands (not `status`/`list-devices`/`ports`/`agents`) show an
-interactive picker instead of erroring — see "Agent hangs" below for why
-that's dangerous for automation.
+To set it once for a whole session: `export TETHER_DEVICE=board0`.
 
 ### Agent/script hangs instead of erroring on ambiguous device
 
-**Cause:** `tether` detected an interactive terminal and is showing a device
-picker menu, waiting for a keypress that will never come under a harness-
-allocated PTY.
+**Cause:** in a terminal, commands meant for people (`tether`, `tail`, `config`,
+…) ask which device you mean. `exec`, `run`, `send`, `expect`, `log` and anything
+with `--json` never ask.
 
-**Fix:** Always set `export TETHER_NONINTERACTIVE=1` (or pass
-`--no-interactive`) for any agent/script/CI context. With it set, the same
-situation fails fast with the `-32015` error above instead of prompting.
-Plain pipes (no PTY at all) are already treated as non-interactive, but a
-PTY-allocated harness is not — set the variable explicitly, don't rely on
-detection.
+**Fix:** pass `-d`, or set `TETHER_NONINTERACTIVE=1` in the script's environment.
 
 ### `status` shows the default device's info instead of the one I want
 
@@ -208,75 +200,55 @@ tether -d <id> config --baud 115200   # change it live, no daemon restart
 ### `exec` times out
 
 **Cause, in order of likelihood:**
-1. The device isn't at a shell prompt at all (still booting, stuck at a
-   bootloader menu, or a raw/vendor monitor).
-2. It's U-Boot **without** the hush parser — such a build can't run `;`,
-   quotes, or `$?` expansion, so `exec`'s wrapper never completes.
-3. It's NuttX (NSH) not registered `shell=nsh`: the default wrapper is longer
-   than NSH's line limit (`CONFIG_LINE_MAX`, 64 or 80 by default).
-4. The device was registered `shell=none`.
+1. The command is simply slow, or waits for input. It may still be running.
+2. The device isn't at a prompt: still booting, waiting for a login, or hung.
+3. Wrong baud rate: `tether log` shows garbage.
+4. The console was recognised wrongly, or never printed a prompt since the
+   daemon started. `tether status` shows what it was taken for.
+5. A U-Boot built without the hush parser, which can't run the wrapper.
 
-**What you'll actually see** — `tether` inspects the buffered pre-timeout
-output and picks the most specific message it can:
-
-- Buffer contains `Unknown command`: `tether: exec timed out after <N>ms —
-  the device looks like a U-Boot / raw console (saw "Unknown command"). Try:
-  tether -d <id> run "<cmd>" -u "=> " --newline cr or set shell=uboot on the
-  device`.
-- Device registered `shell=uboot` but no end-marker ever appeared: `tether:
-  exec timed out after <N>ms on a shell=uboot device — no end marker seen. A
-  U-Boot built without the hush parser can't run exec; fall back to ... run
-  ...`.
-- Buffer contains an NSH prompt or error: `... the device looks like a NuttX
-  shell (NSH) ... Set shell=nsh on the device`.
-- Otherwise: generic `tether: exec timed out after <N>ms — no end-marker
-  seen. Is the device at a shell prompt? ...`.
-- Device registered `shell=none`: `exec` refuses **immediately** (no
-  timeout wait) with the `run`/`send`+`expect` recipe.
-
-**Fix:** For a raw console, use `run` directly instead of `exec`:
-
-```sh
-tether -d <id> run "<cmd>" -u "<prompt-regex>" --newline cr --json
-```
-
-Or register the device's console personality once so both `exec` and `run`
-"just work" from then on: `tetherd -D board=/dev/ttyUSB0,shell=uboot,prompt='=> '`.
-
-### `exec` exit 8 / `exit_code: null`
-
-**Cause:** The command ran and its output was captured correctly, but the
-device shell never substituted a numeric `$?` into the end marker (a
-non-POSIX console — U-Boot without hush is the classic case; the literal
-token `$__trc` or similar shows up in the raw buffer instead of a number).
-`tether` never fabricates a `0` here — it's a distinct signal from success.
-
-**Fix:** See [docs/EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) for the
-full failure analysis. Practically: register `shell=uboot` (or `shell=none`
-for a truly raw console) so `exec` either succeeds cleanly or refuses
-up-front instead of guessing.
-
-### `run` times out with no match
-
-**Cause, in order of likelihood:**
-1. Forgot `--newline` — the command was sent with no line terminator, so
-   the device never saw a complete line.
-2. Wrong `-u`/`--until` pattern (prompt regex doesn't match reality, or
-   needs `--literal` because it contains regex metacharacters like `.`/`$`).
-3. `-u` was omitted and the device has no `prompt=` configured — this one
-   actually fails fast with an explicit error, not a timeout:
-   `tether: run needs a --until/-u pattern (none given and the device has no
-   prompt= configured). e.g. tether ... run "<data>" -u "<prompt-regex>" or
-   set prompt= on the device`.
+What the device printed until then is in the output, and in `output` with
+`--json`. Anything else on the console is in `tether log`.
 
 **Fix:**
 
 ```sh
-tether -d <id> sync --idle-ms 500 --timeout-ms 3000   # discover the real prompt
-tether -d <id> run "<cmd>" -u "<prompt>" --literal --newline cr
+tether log -n 20                       # what is it doing?
+tether send $'\x03'                    # Ctrl-C, if something is stuck
+tether exec "<cmd>" --timeout-ms 60000 # if it is just slow
 ```
 
-`sync` is cheap — use it instead of guessing.
+If the console is recognised wrongly, say what it is when you start the daemon:
+`tetherd -D 'board=/dev/ttyUSB0,shell=uboot,prompt==> '`. For one without a shell
+use `shell=none,prompt=<regex>`; `exec` then waits for that prompt.
+
+### `exec` exit 8 / `exit_code: null`
+
+**Cause:** the command ran and its output is complete, but the console has no
+numeric exit status to report. That is normal for ESP-IDF, Zephyr and vendor
+monitors, which only have a prompt, and for U-Boot without hush. `tether` never
+makes up a `0`.
+
+**Fix:** nothing to fix; judge the command by its output. If it is a U-Boot with
+hush or NuttX, it should report a status: set `shell=uboot` or `shell=nsh`.
+Background: [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md).
+
+### `run` times out with no match
+
+**Cause, in order of likelihood:**
+1. `-u` without `--newline`: nothing was appended, so the device never saw a
+   complete line. `tether` says so when it happens.
+2. Wrong `-u`/`--until` pattern (the regex doesn't match reality, or needs
+   `--literal` because it contains characters like `.` or `$`).
+
+**Fix:**
+
+```sh
+tether -d <id> run "<cmd>"                               # no -u: waits for the prompt
+tether -d <id> run "<cmd>" -u "<pattern>" --newline cr
+```
+
+`tether sync` prints the prompt the console is at.
 
 ### U-Boot runs every command twice
 
@@ -291,14 +263,12 @@ automatically (and warns on stderr if you explicitly pass a conflicting
 
 ### `expect` matches stale output from a previous command
 
-**Cause:** `expect` (and hand-composed `send` + `expect`) has no protection
-against multiple clients interleaving writes, or against matching leftover
-output from before your `send`. It's not a single atomic transaction.
+**Cause:** `expect` on its own starts at the current position, so between `send`
+and `expect` a reply can be missed, and other clients can write.
 
-**Fix:** Use `run` (or `exec` for a shell) instead — both are a single
-server-side transaction that captures the buffer position *before* writing,
-so the match window can't include stale pre-existing output or another
-client's interleaved bytes.
+**Fix:** use `exec` or `run`, which do both in one step. If you need something in
+between, pass the position: `seq=$(tether --json send … | jq .sent_at_seq)`, then
+`tether expect … --from-seq "$seq"`.
 
 ## Locking & sharing
 
