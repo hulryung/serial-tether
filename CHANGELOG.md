@@ -8,6 +8,10 @@ also apply.
 
 ## [Unreleased]
 
+(Nothing yet.)
+
+## [0.13.0] — 2027-01-01
+
 One way in for people (`tether`) and one for scripts and AI agents
 (`tether exec`), without having to know what is on the other end.
 
@@ -20,6 +24,15 @@ One way in for people (`tether`) and one for scripts and AI agents
 - **`exec` and `run` now print the output received before a timeout** on stdout.
 - **`exec` on a `shell=none` device that has `prompt=` now runs** instead of being
   refused.
+- **A second `tetherd` on the same socket now refuses to start.** Stop the old one
+  first when restarting.
+
+### Tested on
+- A NUCLEO-G431RB running NuttX, on macOS. A late fix (remembering the console
+  type during a long command) was made after that run and has only been tested
+  with a simulated console.
+- **Linux, U-Boot, ESP-IDF and Zephyr consoles: simulated only.** The ESP32 reset
+  sequences from 0.12.0 have still not been tried on a real ESP32.
 
 ### Added
 - **The console is recognised from its output.** NuttX and U-Boot no longer need

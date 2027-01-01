@@ -86,7 +86,7 @@ tetherd -D /dev/ttyUSB0 -b 115200
 ```
 
 ```
-Serial Tether 0.12.1
+Serial Tether 0.13.0
   device     /dev/ttyUSB0 @ 115200 baud
   framing    8N1 flow=none
   buffer     64 KiB
