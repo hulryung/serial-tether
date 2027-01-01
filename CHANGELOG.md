@@ -8,6 +8,23 @@ also apply.
 
 ## [Unreleased]
 
+(Nothing yet.)
+
+## [0.12.0] — 2027-01-01
+
+### Upgrading
+- **Restart `tetherd` after upgrading.** `tether reset` needs a daemon of this
+  version, and the fixes below are mostly in the daemon.
+- **Scripts that talk to the socket directly must send `hello` first.** The
+  `tether` CLI already does.
+- **NuttX devices need `shell=nsh`** in their `-D` spec for `exec` to work.
+
+### Not yet tested on hardware
+- The ESP32 reset sequences (`reset --esp32`, `--esp32-run`, `--esp32-usb`) were
+  checked against a model of the reset circuit and esptool's source, **not on a
+  real ESP32**. The NuttX `exec` and concurrent `run` fixes were tested in the
+  NuttX simulator only, and the blocked-write fix with simulated devices only.
+
 ### Security
 - **Every method except `hello` now requires a successful `hello`.** Only
   `attach` used to check, so a TCP client without the auth token could still
