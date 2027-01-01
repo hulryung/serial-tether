@@ -23,7 +23,7 @@ PROMPT=$(tether -s "$SOCK" sync --idle-ms 500 --timeout-ms 3000)
 # starts with a non-space and contains "  - " (two-space dash).
 HELP_OUTPUT=$(
     tether -s "$SOCK" --json run "help" \
-        --newline crlf -u "$PROMPT" --literal \
+        --newline cr -u "$PROMPT" --literal \
         --timeout-ms 5000 --max-output-bytes 65536 \
         | jq -r '.output'
 )

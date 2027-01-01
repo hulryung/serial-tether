@@ -125,6 +125,14 @@ pub struct DeviceInfo {
     /// default (the command's own default applies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newline: Option<String>,
+    /// `"nsh"` | `"uboot"`, recognised from the device's recent output. Only
+    /// present when `shell` was not configured; `shell` itself stays `"posix"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_shell: Option<String>,
+    /// The prompt the console was last seen at, verbatim (not a regex).
+    /// Only present when `prompt` was not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_prompt: Option<String>,
 }
 
 /// Compact summary used in `list_devices` and the new `StatusResult.devices`
@@ -155,6 +163,12 @@ pub struct DeviceSummary {
     /// Default line terminator for `run`. See [`DeviceInfo::newline`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newline: Option<String>,
+    /// See [`DeviceInfo::detected_shell`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_shell: Option<String>,
+    /// See [`DeviceInfo::detected_prompt`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

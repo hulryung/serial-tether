@@ -180,9 +180,17 @@ Non-atomic write. Does not acquire the writer lock; may interleave with sends fr
 → {"error":{
      "code":-32001,
      "message":"timeout",
-     "data":{"buffered":"...","buffered_seq_range":[12389,12440]}
+     "data":{
+       "buffered":"...",            // base64, raw: everything since the start position (at most the last 256 KiB)
+       "buffered_seq_range":[12389,12440],
+       "before":"...",              // the same after strip_ansi / strip_echo / max_output_bytes, as in a match
+       "truncated":false,
+       "original_bytes":null
+     }
    }}
 ```
+
+`buffer_overflow` carries the same `data`. `run` fails the same way.
 
 On match (or timeout), the session's cursor advances to `end_seq`.
 
@@ -290,7 +298,9 @@ device-targeted RPCs.
          "connected":true, "explicitly_disconnected":false,
          "shell":"uboot",                 // "posix" | "uboot" | "nsh" | "none" (default "posix")
          "prompt":"=> ",                  // optional default -u regex for run/sync
-         "newline":"cr"                   // optional default line terminator
+         "newline":"cr",                  // optional default line terminator
+         "detected_shell":"uboot",        // optional: "uboot" | "nsh", recognised from recent output
+         "detected_prompt":"=> "          // optional: the prompt the console was last seen at, as printed
        },
        {"id":"board1", "path":"/dev/ttyUSB1", "baud":9600, ...}
      ],
@@ -300,7 +310,9 @@ device-targeted RPCs.
 
 `shell`/`prompt`/`newline` are the device's console personality (set via the
 `-D shell=|prompt=|newline=` spec). `shell` defaults to `"posix"` and is always
-present; `prompt`/`newline` are omitted when unset. These fields also appear on
+present; `prompt`/`newline` are omitted when unset. `detected_shell` and
+`detected_prompt` are what the daemon recognised in the output, kept until
+another prompt shows up, and omitted until then; a configured value takes precedence. These fields also appear on
 `device` in `status` / `hello`. `default_device` is the id selected when a
 client omits `device_id`.
 Multi-device daemons return `AmbiguousDevice` for any device-targeted

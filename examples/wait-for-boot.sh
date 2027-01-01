@@ -23,7 +23,7 @@ echo "pre-reset prompt: $(printf %q "$PROMPT")"
 
 # Issue the reset. Don't expect a response — the device will start rebooting.
 echo "issuing $RESET_CMD …"
-tether -s "$SOCK" send "$RESET_CMD" --newline crlf >/dev/null
+tether -s "$SOCK" send "$RESET_CMD" --newline cr >/dev/null
 
 # Poll for the prompt to come back. We send a CR every couple of seconds
 # (most bootloaders re-print the prompt on CR), and check whether we get
@@ -39,7 +39,7 @@ while :; do
     fi
     # Try a quick run with the original prompt as the anchor.
     if tether -s "$SOCK" --json run "" \
-        --newline crlf -u "$PROMPT" --literal \
+        --newline cr -u "$PROMPT" --literal \
         --timeout-ms 2000 >/dev/null 2>&1
     then
         echo "back up after ${ELAPSED}s"

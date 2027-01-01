@@ -16,7 +16,7 @@ PROMPT=$(tether -s "$SOCK" sync --idle-ms 500 --timeout-ms 3000)
 run_cmd() {
     local cmd="$1"
     tether -s "$SOCK" --json run "$cmd" \
-        --newline crlf -u "$PROMPT" --literal \
+        --newline cr -u "$PROMPT" --literal \
         --timeout-ms 5000 --max-output-bytes 16384 \
         | python3 -c 'import sys,json; print(json.load(sys.stdin)["output"])'
 }

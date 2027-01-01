@@ -17,7 +17,7 @@ PROMPT=$(tether -s "$SOCK" sync --idle-ms 500 --timeout-ms 3000)
 
 run_cmd() {
     tether -s "$SOCK" --json run "$1" \
-        --newline crlf -u "$PROMPT" --literal \
+        --newline cr -u "$PROMPT" --literal \
         --timeout-ms 5000 \
         | jq -r '.output'
 }

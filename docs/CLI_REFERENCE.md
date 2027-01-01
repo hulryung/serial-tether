@@ -1,8 +1,7 @@
 # CLI Reference
 
 Complete flag-by-flag reference for `tether` (client) and `tetherd` (daemon).
-Generated against the binaries — every flag, default, and value set below is
-what `--help` actually prints, not what an older doc says it prints.
+`tether <command> --help` has the same information.
 
 New to the tool? Start with [docs/GETTING_STARTED.md](GETTING_STARTED.md) or
 the top-level [README.md](../README.md). Task-oriented walkthroughs (flashing
@@ -28,7 +27,12 @@ of repeated per command.
    `tcp://host:port` / `tcp:host:port` for a remote daemon.
 2. `--name <NAME>` if given — shorthand for `-s /tmp/tetherd-<NAME>.sock`.
    Mutually exclusive with `--socket` (for TCP, pass `-s tcp://...` directly).
-3. Default: `/tmp/tetherd.sock`.
+3. `TETHER_SOCKET`, if set: same values as `--socket`.
+4. Default: `/tmp/tetherd.sock`.
+5. If nothing listens there: the only other daemon you run on this machine,
+   including the private one behind an open `tether /dev/ttyUSB0`. With `-d <id>`
+   it is the one that has that device. If several fit, `tether` lists them and
+   asks for `-s`. A line on stderr says which one it joined.
 
 ### Bare-path shorthand
 
@@ -48,12 +52,12 @@ to stderr) — safe to script without checking `pgrep tetherd` first.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-s, --socket <SOCKET>` | `/tmp/tetherd.sock` | Daemon endpoint: UDS path or `tcp://host:port`. |
+| `-s, --socket <SOCKET>` | see above | Daemon endpoint: UDS path or `tcp://host:port`. Same as `TETHER_SOCKET`. |
 | `--name <NAME>` | — | Connect to `/tmp/tetherd-<NAME>.sock`. Conflicts with `--socket`. |
-| `-d, --device-id <ID>` | — | Device to target. Required on multi-device daemons (else `-32015 ambiguous_device`); optional on single-device daemons. |
-| `--json` | `false` | Emit raw JSON instead of human-readable text. Always use this for scripts/agents. |
+| `-d, --device-id <ID>` | — | Device to target. Required on multi-device daemons (else `-32015 ambiguous_device`); optional on single-device daemons. Same as `TETHER_DEVICE`. |
+| `--json` | `false` | Print JSON instead of text, never prompt. If tether itself fails, the JSON has an `error` field — see [Exit codes](#exit-codes). |
 | `--auto-reconnect` | `false` | Auto-reconnect + retry once on a `device_disconnected` reply. |
-| `--no-interactive` | `false` | Never show an interactive port/device picker; fail with the normal error instead. Same as `TETHER_NONINTERACTIVE=1`. |
+| `--no-interactive` | `false` | Never show an interactive port/device picker; fail with the normal error instead. `exec`, `run`, `send`, `expect`, `log` and anything with `--json` never prompt anyway. Same as `TETHER_NONINTERACTIVE=1`. |
 | `--auth-token <TOKEN>` | — | Auth token for TCP transport. Same as `TETHER_AUTH_TOKEN` env var. |
 | `-D, --device <DEVICE>` | — | Standalone mode: spawn a private `tetherd` for this device (accepts the same `[ID=]PATH[,KEY=VAL...]` spec as `tetherd -D`). Mutually exclusive with `-s tcp://...` / explicit `-s`. |
 | `-b, --baud <BAUD>` | `115200` | Baud for standalone mode (`-D`) only. |
@@ -104,6 +108,27 @@ tether tail [OPTIONS]
 ```sh
 tether -d board0 tail > console.log &     # background logger
 tether -d board0 tail --from start        # see what's already buffered
+```
+
+#### `log`
+
+Print what the device has output so far, and exit. Reads the daemon's buffer
+(64 KiB unless `tetherd --buffer-capacity` says otherwise), so it includes what
+came before you looked: a boot log, a crash. Sends nothing to the device.
+
+```
+tether log [OPTIONS]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-n, --lines <N>` | `100`, or all with `--from-seq` | Only the last N lines. |
+| `--from-seq <SEQ>` | — | Only output after this position: `end_seq` of an earlier `--json` result, or `sent_at_seq` from `send`. |
+| `--max-output-bytes <N>` | `65536` | Print at most this much; older output is dropped first. |
+
+```sh
+tether log                      # the last 100 lines
+tether --json log -n 20         # with end_seq, to continue from later
 ```
 
 #### `sync`
@@ -162,14 +187,17 @@ tether expect [OPTIONS] <PATTERN>
 | `--literal` | off | Match `<PATTERN>` as a fixed string, not a regex. |
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes before matching. |
 | `--max-output-bytes <N>` | `8192` | Cap captured pre-match output to the trailing N bytes. |
+| `--from-seq <SEQ>` | now | Search from this position. Pass the `sent_at_seq` that `send` printed, or a reply that arrives before `expect` starts is missed. |
 
 ```sh
 tether -d board0 expect "# $" --timeout-ms 3000
+
+seq=$(tether --json send "reboot" --newline cr | jq .sent_at_seq)
+tether expect "login: " --from-seq "$seq" --timeout-ms 60000
 ```
 
-Prefer `run` over hand-composed `send` + `expect` — see
-[AGENT_USAGE.md](AGENT_USAGE.md#race-free-patterns) for why (interleaving
-between two clients can corrupt matching).
+Prefer `run` when nothing has to happen in between: it also keeps other clients
+from writing until the match.
 
 #### `run`
 
@@ -183,36 +211,44 @@ tether run [OPTIONS] <DATA>
 | Arg/Flag | Default | Meaning |
 |---|---|---|
 | `<DATA>` | — | Data/command to send before waiting for `--until`. |
-| `-u, --until <PATTERN>` | device `prompt=`, else required | Pattern that ends the wait (regex unless `--literal`). |
+| `-u, --until <PATTERN>` | device `prompt=`, else the prompt the console is sitting at | Pattern that ends the wait (regex unless `--literal`). |
 | `--timeout-ms <MS>` | `3000` | Give up waiting for `--until`. Counted from when the command is sent; time queued behind another client's `run`/`exec`/`lock` comes on top (`--preempt fail` = don't queue). |
 | `--literal` | off | Match `--until` as a literal string. |
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes before matching. |
 | `--strip-echo <BOOL>` | `true` | Strip the echoed command line from the response. |
 | `--max-output-bytes <N>` | `8192` | Cap captured output to the trailing N bytes. |
 | `--preempt <MODE>` | `queue` | Writer-lock contention behavior: `queue` \| `fail` \| `force`. |
-| `--newline <NL>` | device `newline=`, else `none` | Terminator to append: `none` \| `lf` \| `cr` \| `crlf`. **Never `crlf` toward U-Boot** — double-executes. |
+| `--newline <NL>` | device `newline=`, else `cr` without `-u` and `none` with it | Terminator to append: `none` \| `lf` \| `cr` \| `crlf`. **Never `crlf` toward U-Boot** — double-executes. |
 
-If `-u`/`--until` is omitted and the device has no `prompt=` configured, `run`
-errors with the exact `-u` invocation to use — it never guesses.
+Without `-u`, `run` sends the command and waits for the prompt to come back. If
+the console isn't at a recognisable prompt, it fails at once and says what to
+pass. With `-u`, nothing is appended to your data unless you ask for it with
+`--newline`.
 
 `run` exits 0 as soon as the pattern matches. It does not know the command's
 own status, so an unknown or failing command still exits 0 — use `exec` for
 that.
 
 ```sh
-tether -d board0 run "version" -u "# " --literal --timeout-ms 3000
-tether -d board0 --json run "printenv" -u "=> " --literal --newline cr
+tether run "version"                                             # wait for the prompt
+tether run "boot" --newline cr -u "login: " --timeout-ms 60000   # wait for something else
 ```
 
 #### `exec`
 
-Run a shell command on the device and capture just its output. Wraps
-`<DATA>` so the device shell brackets the output with unique begin/end
-markers and reports the command's exit status in-band, then returns only the
-bytes the command produced — echoed command line dropped even if the
-terminal wrapped it. Exits with the **device command's own status**, like
-`ssh`. Assumes a POSIX-ish shell (busybox/dash/bash/hush U-Boot) at a prompt;
-refuses immediately on a device registered `shell=none`.
+Run a command on the device: prints its output, exits with its status, like
+`ssh host cmd`. The echoed command and the prompt are not part of the output.
+
+How it frames the command depends on the console, which the daemon recognises
+from the device's output, unless `shell=` / `prompt=` is set:
+
+| Console | How | Status |
+|---|---|---|
+| Linux, busybox, U-Boot with hush | begin and end markers around the command | the command's own |
+| NuttX (`nsh> `) | the command, then a short status line | 0 or 1, all NSH reports |
+| only a prompt (ESP-IDF, Zephyr, monitors) | the command, then wait for the same prompt | none: exit 8, `exit_code: null` |
+
+A device set to `shell=none` without `prompt=` is refused immediately.
 
 ```
 tether exec [OPTIONS] <DATA>
@@ -229,21 +265,21 @@ tether exec [OPTIONS] <DATA>
 
 ```sh
 tether -d board0 exec "uname -a"
-tether -d board0 exec "cat /proc/uptime" --json     # {output, exit_code, duration_ms}
+tether -d board0 exec "cat /proc/uptime" --json     # {output, exit_code, duration_ms, truncated}
 if tether -d board0 exec "test -f /etc/os-release"; then echo present; fi
 ```
 
-See [docs/EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) for the
-`exit_code: null` / exit-8 case, and [COOKBOOK.md](COOKBOOK.md) for U-Boot
-setup via `shell=uboot`. NuttX (NSH) needs `shell=nsh`; see
-[§5 there](EXEC_NONPOSIX_SHELLS.md#5-nuttx-nsh).
+After a timeout the output so far is still printed, and the command may still be
+running on the device: look with `tether log`, stop it with
+`tether send $'\x03'`. Background: [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md).
 
 ### Inspection
 
 #### `status`
 
-Show daemon + device status (buffer occupancy, lock holder, attached
-sessions).
+Show the device, its settings, what kind of console it looks like, and who is
+connected. The text is for people and may change; scripts should use `--json`,
+which also has the buffer positions and the lock holder.
 
 ```
 tether status [OPTIONS]
@@ -270,7 +306,8 @@ tether --json status | jq '.devices[] | select(.id == "board0")'
 #### `list-devices`
 
 List every device the daemon manages: id, path, serial settings, connected
-state, console personality (`shell`/`prompt`/`newline`), and which id is the
+state, console personality (`shell`/`prompt`/`newline` as configured,
+`detected_shell`/`detected_prompt` as seen in the output), and which id is the
 default (used when `-d` is omitted on a single-device daemon).
 
 ```
@@ -328,19 +365,14 @@ can't accept these — returns `-32007 unsupported_serial_op`.
 
 #### `agents`
 
-Print a self-contained cookbook for AI agents and exit — no daemon needed.
-The canonical commands, exit codes, and pitfalls, safe to paste into an
-`AGENTS.md` / `CLAUDE.md` block.
+Print the one-page [guide for AI agents](AGENT_USAGE.md) and exit; no daemon
+needed.
 
 ```
 tether agents [OPTIONS]
 ```
 
 No subcommand-specific flags.
-
-```sh
-tether agents > AGENTS.md
-```
 
 ### Line control
 
@@ -542,7 +574,7 @@ omitted:
 | `stop-bits` | `1`\|`2` | Stop bits. |
 | `flow` | `none`\|`software`\|`hardware` | Flow control. |
 | `pty` / `pty=<PATH>` | — | Also expose a daemon-side virtual serial port for a non-tether tool. Bare `pty` links at `/tmp/tether-<id>.pty`; `pty=<PATH>` uses your own path. A PTY has no modem lines or real baud — DTR/RTS auto-reset and mid-stream baud changes aren't forwarded through it. |
-| `shell` | `posix`\|`uboot`\|`nsh`\|`none` (default `posix`) | Console personality. `uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`; `nsh` (NuttX) makes `exec` fit NSH's short line limit and defaults `newline=cr` and `prompt=nsh> `; `none` makes `exec` refuse immediately (raw console — use `run`/`send`/`expect`). |
+| `shell` | `posix`\|`uboot`\|`nsh`\|`none` (default: recognised from the output, else `posix`) | Console personality; rarely needed. `uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`; `nsh` (NuttX) makes `exec` fit NSH's short line limit and defaults `newline=cr` and `prompt=nsh> `; `none` means no shell: `exec` waits for `prompt=` if that is set, else refuses immediately. |
 | `prompt` | regex | Default `-u` for `run`/`sync`. Must not contain a comma (the spec is comma-delimited). |
 | `newline` | `lf`\|`cr`\|`crlf`\|`none` | Default line terminator for `run`/`exec`. |
 
@@ -561,15 +593,15 @@ tetherd -D 'board=/dev/ttyUSB0,shell=uboot,prompt==> ',newline=cr'    # console 
 | Code | Meaning |
 |---|---|
 | `0` | ok / matched |
-| `1` | usage error (clap — bad flags/args) |
+| `1` | usage error (bad or missing flags/args) |
 | `2` | protocol/RPC error (any JSON-RPC error not covered by a code below, e.g. `-32015 ambiguous_device`, `-32009 device_not_found`) |
 | `3` | connection error (couldn't dial the socket — daemon down, wrong `-s`, etc.) |
 | `4` | device disconnected (USB unplugged, or the device is explicitly `disconnect`ed) |
 | `5` | buffer overflow (no match within the 1 MiB search window; not related to `--max-output-bytes`, which only truncates) |
 | `6` | lock contention (another session holds the writer lock; a one-line explanation goes to stderr) |
 | `7` | unauthorized (TCP transport: `--auth-token`/`TETHER_AUTH_TOKEN` missing or wrong) |
-| `8` | `exec` ran, but the device shell reported no numeric status (non-POSIX console; `exit_code: null` in `--json`) — see [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) |
-| `124` | timeout (no match within `--timeout-ms`) |
+| `8` | `exec` ran, but the console reports no numeric status (only a prompt, or a non-POSIX shell; `exit_code: null` in `--json`) — see [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) |
+| `124` | timeout (no match within `--timeout-ms`); what arrived until then is still printed |
 
 Two commands additionally **pass through a child/device exit status** instead
 of using the table above:
@@ -579,15 +611,27 @@ of using the table above:
 - `pty -- <EXEC>...` exits with `<EXEC>`'s own status once it exits (a
   signal death is reported as `1`).
 
-Note exit `6` (lock contention) prints **no message at all**, on either
-stdout or stderr, even with `--json` — the exit code is the only signal.
-Check `tether status` → `lock.holder_session_id` to see who holds it.
+With `--json`, a failure of tether itself is an object on stdout, and the message
+also goes to stderr:
+
+```json
+{"error": "timeout", "message": "...", "output": "what arrived so far", "truncated": false, "end_seq": 5120}
+```
+
+`error` is one of `usage` (1), `protocol` (2), `connection` (3),
+`device_disconnected` (4), `buffer_overflow` (5), `lock_contention` (6),
+`unauthorized` (7), `timeout` (124). `output`, `truncated` and `end_seq` come with
+`timeout` and `buffer_overflow` only. A result without `error` means the exit code
+is the device command's own. Arguments that can't be parsed at all are reported
+as text on stderr.
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
-| `TETHER_NONINTERACTIVE=1` | Same as `--no-interactive`: never show an interactive picker; agents/automation under a PTY should always set this. |
+| `TETHER_SOCKET` | Same as `--socket`. Ignored with `-s`, `--name` or `-D`. |
+| `TETHER_DEVICE` | Same as `--device-id`. Ignored with `-d` or `-D`. |
+| `TETHER_NONINTERACTIVE=1` | Same as `--no-interactive`. |
 | `TETHER_AUTH_TOKEN` | Same as `--auth-token` (client-side, for TCP transport). |
 | `TETHER_PTY` | Set by `tether pty -- <EXEC>...` in the spawned child's environment to the virtual port's path (in addition to `{}` substitution in its args). |
 | `RUST_LOG` | Log level for `tetherd`'s tracing output (e.g. `RUST_LOG=debug`). Defaults to `info`. Read by the daemon only. |

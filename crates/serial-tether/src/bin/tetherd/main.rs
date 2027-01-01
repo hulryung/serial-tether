@@ -1,5 +1,6 @@
 mod buffer;
 mod conn;
+mod console;
 mod handlers;
 mod pty;
 mod serial;
@@ -509,6 +510,15 @@ async fn main() -> Result<()> {
     }
 
     let socket_path = resolve_socket(args.socket.as_ref(), args.name.as_deref());
+    // Before touching any port: taking over a live daemon's socket would cut it
+    // off from new clients while it keeps the port.
+    if !args.no_uds && std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
+        anyhow::bail!(
+            "another tetherd is already listening on {}. Use it with `tether`, stop it first, \
+             or give this one its own --name",
+            socket_path.display()
+        );
+    }
 
     // Global defaults — applied to any device whose -D spec didn't override.
     let g_data_bits = SerialDataBits::from_u8(args.data_bits)
@@ -626,6 +636,7 @@ async fn main() -> Result<()> {
             .or_else(|| (shell == "nsh").then(|| "nsh> ".into()));
         let console = crate::state::ConsolePersonality {
             shell,
+            shell_configured: spec.shell.is_some(),
             prompt,
             newline,
         };
@@ -642,6 +653,7 @@ async fn main() -> Result<()> {
             events: events_tx,
             lock: Arc::new(crate::state::WriterLock::default()),
             console,
+            last_seen_console: Default::default(),
         });
 
         // Optional virtual serial port (PTY) so non-tether tools can share
@@ -785,8 +797,15 @@ async fn main() -> Result<()> {
     // Listener tasks now loop forever (accept errors are logged and
     // retried, never fatal — see above), so this simply blocks main() for
     // the life of the process; it returns only if a listener task panics.
-    for h in listener_tasks {
-        let _ = h.await;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("SIGTERM handler")?;
+    tokio::select! {
+        _ = async { for h in listener_tasks { let _ = h.await; } } => {}
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    if !args.no_uds {
+        let _ = std::fs::remove_file(&socket_path);
     }
     Ok(())
 }
