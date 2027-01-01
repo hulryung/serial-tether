@@ -1627,3 +1627,31 @@ fn survives_accept_error_under_fd_exhaustion() {
         "daemon should still be alive and answering `status` after an fd-exhaustion accept() error, got: {v}"
     );
 }
+
+#[test]
+fn zz_probe_flood() {
+    use std::os::unix::net::UnixStream;
+    let (mut first, mut recovered, mut ms) = (0, 0, 0);
+    let n = 25;
+    for _ in 0..n {
+        let pty = spawn_pty();
+        let d = spawn_daemon_with_fd_limit(std::slice::from_ref(&pty.path), 48);
+        let conns: Vec<_> = (0..200).filter_map(|_| UnixStream::connect(&d.socket).ok()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        drop(conns);
+        if tether_exit(&d, &["status"]).0 != 0 {
+            first += 1;
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(100));
+                if tether_exit(&d, &["status"]).0 == 0 {
+                    recovered += 1;
+                    ms = ms.max(t.elapsed().as_millis());
+                    break;
+                }
+            }
+        }
+    }
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "PROBE flood: {n} runs, first try failed {first}, recovered {recovered}, slowest {ms} ms");
+}
