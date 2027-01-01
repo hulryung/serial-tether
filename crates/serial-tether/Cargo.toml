@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "embedded", "development-tools"]
 
 [[bin]]
 name = "tether"
-path = "src/bin/tether.rs"
+path = "src/bin/tether/main.rs"
 
 [[bin]]
 name = "tetherd"
