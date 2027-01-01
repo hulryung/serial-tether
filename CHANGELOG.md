@@ -10,6 +10,20 @@ also apply.
 
 (Nothing yet.)
 
+## [0.12.1] — 2027-01-01
+
+Same code as 0.12.0, which reached crates.io only: its Apple Silicon build
+could not start, so there were no prebuilt binaries and no Homebrew update.
+**Coming from 0.11.0, read the [0.12.0 notes][0.12.0-notes] before upgrading**:
+restart `tetherd` afterwards, and note that the new ESP32 reset sequences have
+not been tried on a real ESP32.
+
+[0.12.0-notes]: https://github.com/hulryung/serial-tether/blob/main/CHANGELOG.md#0120--2027-01-01
+
+### Internal
+- Apple Silicon binaries are built on `macos-15`; GitHub retired `macos-14`.
+- Pull requests now build the release binaries for every platform.
+
 ## [0.12.0] — 2027-01-01
 
 ### Upgrading
