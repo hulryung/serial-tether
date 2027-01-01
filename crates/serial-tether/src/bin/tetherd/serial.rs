@@ -22,6 +22,8 @@ use parking_lot::Mutex;
 use tokio::io::{unix::AsyncFd, AsyncRead as _, AsyncWrite as _, Interest, ReadBuf};
 use tokio::sync::{broadcast, mpsc, Notify};
 
+use tether_protocol::LineStep;
+
 use crate::buffer::RingBuffer;
 use crate::state::{DeviceEvent, DeviceEventKind, DeviceState};
 
@@ -141,6 +143,9 @@ pub struct ModemStatus {
     pub dsr: bool,
     pub ri: bool,
     pub dcd: bool,
+    /// Output lines, as currently driven.
+    pub dtr: bool,
+    pub rts: bool,
 }
 
 /// Control commands sent into the serial owner task.
@@ -169,7 +174,12 @@ pub enum ControlMsg {
         on: bool,
         ack: tokio::sync::oneshot::Sender<Result<(), std::io::Error>>,
     },
-    /// Read the four input modem status lines (CTS / DSR / RI / DCD).
+    /// Run a DTR/RTS sequence without letting anything else in between.
+    DriveLines {
+        steps: Vec<LineStep>,
+        ack: tokio::sync::oneshot::Sender<Result<(), std::io::Error>>,
+    },
+    /// Read the modem status lines, inputs and outputs.
     ReadModem {
         ack: tokio::sync::oneshot::Sender<Result<ModemStatus, std::io::Error>>,
     },
@@ -240,6 +250,10 @@ impl SerialControl {
 
     pub async fn set_rts(&self, on: bool) -> Result<(), std::io::Error> {
         ctrl_send_unit(&self.tx, |ack| ControlMsg::SetRts { on, ack }).await
+    }
+
+    pub async fn drive_lines(&self, steps: Vec<LineStep>) -> Result<(), std::io::Error> {
+        ctrl_send_unit(&self.tx, |ack| ControlMsg::DriveLines { steps, ack }).await
     }
 
     pub async fn read_modem(&self) -> Result<ModemStatus, std::io::Error> {
@@ -615,14 +629,135 @@ fn write_apply_to_cfg(
     if let Some(v) = flow_control { c.flow_control = v; }
 }
 
-/// Read the four input modem status lines from a tokio-serial port.
+/// Under hardware flow control the driver raises and drops RTS by itself, so
+/// setting it by hand is ignored or undone depending on the driver. Refuse
+/// instead of pretending: on boards that reset through RTS the caller would
+/// believe a reset happened.
+fn check_rts_is_ours(cfg: &Mutex<SerialConfig>) -> std::io::Result<()> {
+    if cfg.lock().flow_control == FlowControl::Hardware {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RTS is driven by hardware flow control on this device; \
+             turn that off first (`tether config --flow none`)",
+        ));
+    }
+    Ok(())
+}
+
+/// The output lines (`TIOCM_*` bits) as currently driven.
+fn line_bits(s: &tokio_serial::SerialStream) -> std::io::Result<libc::c_int> {
+    let mut bits: libc::c_int = 0;
+    // SAFETY: the fd is open and TIOCMGET writes one int.
+    if unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCMGET, &mut bits) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bits)
+}
+
+/// Set DTR and/or RTS. Given both, they change in a single ioctl: ESP32-style
+/// reset circuits act on the combination, so passing through an intermediate
+/// one can release the chip from reset with the wrong boot mode.
+fn set_lines(
+    s: &mut tokio_serial::SerialStream,
+    dtr: Option<bool>,
+    rts: Option<bool>,
+) -> std::io::Result<()> {
+    use tokio_serial::SerialPort as _;
+    match (dtr, rts) {
+        (Some(dtr), Some(rts)) => {
+            let mut bits = line_bits(s)? & !(libc::TIOCM_DTR | libc::TIOCM_RTS);
+            if dtr {
+                bits |= libc::TIOCM_DTR;
+            }
+            if rts {
+                bits |= libc::TIOCM_RTS;
+            }
+            // SAFETY: the fd is open and TIOCMSET reads one int.
+            if unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCMSET, &bits) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        (Some(dtr), None) => s.write_data_terminal_ready(dtr).map_err(serialport_to_io),
+        (None, Some(rts)) => s.write_request_to_send(rts).map_err(serialport_to_io),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Run a DTR/RTS sequence. Keeps reading meanwhile so the boot log that
+/// follows a reset isn't held up. `Err` means the port itself went away and
+/// carries the reason to end the session with; the ack is always sent.
+async fn drive_lines(
+    port: &mut SerialPort,
+    steps: Vec<LineStep>,
+    ack: tokio::sync::oneshot::Sender<Result<(), std::io::Error>>,
+    buffer: &RingBuffer,
+    cfg: &Mutex<SerialConfig>,
+) -> Result<(), String> {
+    if matches!(port, SerialPort::Fd(_)) {
+        let _ = ack.send(Err(unsupported()));
+        return Ok(());
+    }
+    if steps.iter().any(|s| s.rts.is_some()) {
+        if let Err(e) = check_rts_is_ours(cfg) {
+            let _ = ack.send(Err(e));
+            return Ok(());
+        }
+    }
+    let mut read_buf = [0u8; 4096];
+    for step in steps {
+        if let SerialPort::Real(s) = port {
+            if let Err(e) = set_lines(s, step.dtr, step.rts) {
+                let _ = ack.send(Err(e));
+                return Ok(());
+            }
+        }
+        let Some(ms) = step.wait_ms else { continue };
+        let sleep = tokio::time::sleep(Duration::from_millis(ms));
+        tokio::pin!(sleep);
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = &mut sleep => break,
+                ev = port.next_io(None, &mut read_buf) => ev,
+            };
+            let reason = match ev {
+                IoEvent::Read(Ok(n)) if n > 0 => {
+                    buffer.push(&read_buf[..n]);
+                    continue;
+                }
+                IoEvent::Read(Err(e)) => format!("read error: {e}"),
+                _ => "EOF".to_string(),
+            };
+            let _ = ack.send(Err(std::io::Error::other(format!(
+                "port went away during the DTR/RTS sequence ({reason}); \
+                 boards with native USB can do this when they reset"
+            ))));
+            return Err(reason);
+        }
+    }
+    let _ = ack.send(Ok(()));
+    Ok(())
+}
+
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "device backend doesn't support this",
+    )
+}
+
+/// Read the modem status lines from a tokio-serial port.
 fn read_modem_real(s: &mut tokio_serial::SerialStream) -> std::io::Result<ModemStatus> {
     use tokio_serial::SerialPort as _;
+    let out = line_bits(s)?;
     Ok(ModemStatus {
         cts: s.read_clear_to_send().map_err(serialport_to_io)?,
         dsr: s.read_data_set_ready().map_err(serialport_to_io)?,
         ri: s.read_ring_indicator().map_err(serialport_to_io)?,
         dcd: s.read_carrier_detect().map_err(serialport_to_io)?,
+        dtr: out & libc::TIOCM_DTR != 0,
+        rts: out & libc::TIOCM_RTS != 0,
     })
 }
 
@@ -685,11 +820,16 @@ async fn handle_ctrl_real(
             CtrlOutcome::Continue
         }
         ControlMsg::SetDtr { on, ack } => {
-            let _ = ack.send(s.write_data_terminal_ready(on).map_err(serialport_to_io));
+            let _ = ack.send(set_lines(s, Some(on), None));
             CtrlOutcome::Continue
         }
         ControlMsg::SetRts { on, ack } => {
-            let _ = ack.send(s.write_request_to_send(on).map_err(serialport_to_io));
+            let _ = ack.send(check_rts_is_ours(cfg).and_then(|()| set_lines(s, None, Some(on))));
+            CtrlOutcome::Continue
+        }
+        // `io_loop` runs this one itself.
+        ControlMsg::DriveLines { ack, .. } => {
+            let _ = ack.send(Err(unsupported()));
             CtrlOutcome::Continue
         }
         ControlMsg::ReadModem { ack } => {
@@ -718,8 +858,6 @@ async fn handle_ctrl_fd(
     cfg: &Arc<Mutex<SerialConfig>>,
     state: &Arc<Mutex<DeviceState>>,
 ) -> CtrlOutcome {
-    let unsupported =
-        || std::io::Error::new(std::io::ErrorKind::Unsupported, "device backend doesn't support this");
     match msg {
         ControlMsg::Apply {
             baud,
@@ -738,7 +876,8 @@ async fn handle_ctrl_fd(
         }
         ControlMsg::SendBreak { ack, .. }
         | ControlMsg::SetDtr { ack, .. }
-        | ControlMsg::SetRts { ack, .. } => {
+        | ControlMsg::SetRts { ack, .. }
+        | ControlMsg::DriveLines { ack, .. } => {
             let _ = ack.send(Err(unsupported()));
             CtrlOutcome::Continue
         }
@@ -786,7 +925,8 @@ fn handle_ctrl_closed(
         }
         ControlMsg::SendBreak { ack, .. }
         | ControlMsg::SetDtr { ack, .. }
-        | ControlMsg::SetRts { ack, .. } => {
+        | ControlMsg::SetRts { ack, .. }
+        | ControlMsg::DriveLines { ack, .. } => {
             let _ = ack.send(Err(not_connected()));
             CtrlOutcome::Continue
         }
@@ -940,14 +1080,21 @@ async fn io_loop(
             _ = &mut kicked => return "forced reconnect".to_string(),
             msg = ctrl_rx.recv() => {
                 let Some(msg) = msg else { return "control channel closed".into() };
-                let outcome = match port {
-                    SerialPort::Real(s) => handle_ctrl_real(s, msg, cfg, state).await,
-                    SerialPort::Fd(_) => handle_ctrl_fd(msg, cfg, state).await,
+                let outcome = match (msg, &mut *port) {
+                    // Needs the whole port: it reads while it waits.
+                    (ControlMsg::DriveLines { steps, ack }, port) => {
+                        match drive_lines(port, steps, ack, buffer, cfg).await {
+                            Ok(()) => CtrlOutcome::Continue,
+                            Err(reason) => CtrlOutcome::ExitSession(reason),
+                        }
+                    }
+                    (msg, SerialPort::Real(s)) => handle_ctrl_real(s, msg, cfg, state).await,
+                    (msg, SerialPort::Fd(_)) => handle_ctrl_fd(msg, cfg, state).await,
                 };
                 if let CtrlOutcome::ExitSession(reason) = outcome {
                     return reason;
                 }
-                // A long BREAK shouldn't count against the write.
+                // A long BREAK or line sequence shouldn't count against the write.
                 if let Some(w) = pending.as_mut() {
                     w.stall_deadline = next_stall_deadline();
                 }

@@ -237,8 +237,9 @@ For flashing, take the device's writer lock so nothing else can interleave
 bytes, and drive the board reset on the *real* port (a PTY carries no DTR/RTS):
 
 ```sh
-tether -d a35 reset --seq "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0"
+tether -d a35 reset --esp32         # download mode; --seq "…" for other wirings
 tether -d a35 pty --lock -- flasher --port {} --no-reset ...
+tether -d a35 reset --esp32-run     # reboot into the new firmware
 # while --lock is held, other sessions' writes fail with lock_contention
 ```
 

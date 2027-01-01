@@ -190,7 +190,7 @@ fn nothing_but_hello_works_before_authentication() {
     let methods = [
         "attach", "detach", "send", "expect", "run", "lock", "unlock", "status", "list_ports",
         "list_devices", "set_device", "reconnect", "send_break", "set_dtr", "set_rts",
-        "read_modem_status", "disconnect_device", "connect_device",
+        "drive_lines", "read_modem_status", "disconnect_device", "connect_device",
     ];
     let mut c = Client::tcp(port);
     for m in methods {
@@ -370,4 +370,59 @@ fn tail_from_start_replays_the_buffer_of_a_quiet_device() {
     let _ = tail.kill();
     let _ = tail.wait();
     assert_eq!(got.expect("tail printed nothing"), "last words\r\n");
+}
+
+/// RTS belongs to the driver under hardware flow control, so a reset through it
+/// must fail loudly rather than appear to work.
+#[test]
+fn rts_cannot_be_driven_under_hardware_flow_control() {
+    let dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &["--flow-control", "hardware"]);
+    let mut c = Client::uds(&d);
+    c.hello(None);
+    for (method, params) in [
+        ("set_rts", json!({"on": true})),
+        ("drive_lines", json!({"steps": [{"rts": true, "wait_ms": 1}, {"rts": false}]})),
+    ] {
+        let r = c.call(method, params);
+        // macOS PTYs end up on the backend without any modem lines.
+        let want = if cfg!(target_os = "linux") { -32008 } else { -32007 };
+        assert_eq!(r["error"]["code"], json!(want), "{method}: {r}");
+    }
+}
+
+#[test]
+fn drive_lines_rejects_empty_and_endless_sequences() {
+    let dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    let mut c = Client::uds(&d);
+    c.hello(None);
+    for steps in [json!([]), json!([{"wait_ms": 60_000}, {"wait_ms": 1}]), json!([{"wait_ms": u64::MAX}, {"wait_ms": 1}])] {
+        let r = c.call("drive_lines", json!({"steps": steps}));
+        assert_eq!(r["error"]["code"], json!(-32602), "{r}");
+    }
+}
+
+/// The boot log must come through while a reset sequence is still waiting.
+/// (Linux only: needs a PTY on the tty backend. Waits alone touch no line.)
+#[cfg(target_os = "linux")]
+#[test]
+fn output_is_read_while_a_line_sequence_waits() {
+    let mut dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    let mut c = Client::uds(&d);
+    c.hello(None);
+    let t0 = Instant::now();
+    let id = c.post("drive_lines", json!({"steps": [{"wait_ms": 1500}]}));
+    std::thread::sleep(Duration::from_millis(200));
+    dev.emit(b"rst:0x1 (POWERON_RESET)");
+
+    let mut other = Client::uds(&d);
+    other.hello(None);
+    while other.ok("status", json!({}))["buffer"]["head_seq"] != json!(23) {
+        assert!(t0.elapsed() < Duration::from_millis(1400), "output held up by the sequence");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(c.wait(id).get("result").is_some());
+    assert!(t0.elapsed() >= Duration::from_millis(1500));
 }

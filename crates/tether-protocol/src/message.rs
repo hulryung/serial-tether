@@ -290,6 +290,26 @@ pub struct SetLineParams {
     pub on: bool,
 }
 
+/// One step of `drive_lines`: set the given lines, then wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineStep {
+    /// `true` asserts DTR. When `rts` is given too, both change at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rts: Option<bool>,
+    /// Pause after setting the lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriveLinesParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub steps: Vec<LineStep>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadModemStatusResult {
     /// Clear To Send.
@@ -300,6 +320,13 @@ pub struct ReadModemStatusResult {
     pub ri: bool,
     /// Data Carrier Detect.
     pub dcd: bool,
+    /// What we are driving DTR to. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtr: Option<bool>,
+    /// What RTS is driven to — by us, or by the driver under hardware flow
+    /// control. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rts: Option<bool>,
 }
 
 // ---------- Explicit connect / disconnect (since v0.8) ----------

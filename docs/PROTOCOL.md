@@ -333,9 +333,9 @@ Errors:
 - `-32602 invalid_params` — no fields supplied.
 - `-32005 device_disconnected` — set during a reconnect attempt; the new settings are remembered and applied on the next successful open.
 
-### 6.12 `send_break` / `set_dtr` / `set_rts` / `read_modem_status` (since v0.8)
+### 6.12 `send_break` / `set_dtr` / `set_rts` / `drive_lines` / `read_modem_status` (since v0.8)
 
-Tio-style line / break / modem control. All four take an optional
+Tio-style line / break / modem control. All of them take an optional
 `device_id`. Hardware-only — the Fd backend (PTYs, pipes) returns
 `-32007 unsupported_serial_op`.
 
@@ -350,8 +350,27 @@ Tio-style line / break / modem control. All four take an optional
 → {"result":{"ok":true}}
 
 {"method":"read_modem_status","params":{}}
-→ {"result":{"cts":true, "dsr":false, "ri":false, "dcd":true}}
+→ {"result":{"cts":true, "dsr":false, "ri":false, "dcd":true, "dtr":true, "rts":true}}
+
+{"method":"drive_lines","params":{"steps":[
+  {"dtr":false,"rts":true,"wait_ms":100},
+  {"rts":false}
+]}}
+→ {"result":{"ok":true}}
 ```
+
+`dtr` / `rts` in `read_modem_status` are the outputs as currently driven;
+daemons before v0.12 omit them.
+
+`drive_lines` (since v0.12) runs a reset sequence inside the daemon and answers
+when it is done. Each step sets `dtr` and/or `rts` (both in one operation when
+both are given), then waits `wait_ms`. Nothing else touches the device in
+between, output is still read, and the sequence finishes even if the client
+disconnects. Waits may add up to 60 s; more, or an empty list, is
+`-32602 invalid_params`.
+
+`set_rts`, and `drive_lines` with any `rts`, fail with
+`-32008 invalid_serial_setting` under `flow_control:"hardware"`.
 
 ### 6.13 `disconnect_device` / `connect_device` (since v0.8)
 

@@ -368,7 +368,8 @@ tether dtr [OPTIONS] <STATE>
 
 #### `rts`
 
-Drive the RTS (Request To Send) output line. Same shape as `dtr`.
+Drive the RTS (Request To Send) output line. Same shape as `dtr`. Fails under
+`flow=hardware`, where the driver owns RTS.
 
 ```
 tether rts [OPTIONS] <STATE>
@@ -380,14 +381,16 @@ tether rts [OPTIONS] <STATE>
 
 #### `lines`
 
-Read the four input modem status lines.
+Read the modem status lines: the inputs, and DTR/RTS as currently driven.
 
 ```
 tether lines [OPTIONS]
 ```
 
 No subcommand-specific flags. Human output looks like `CTS=1 DSR=0 RI=0
-DCD=1`; `--json` gives `{"cts":true,"dsr":false,"ri":false,"dcd":true}`.
+DCD=1 DTR=1 RTS=1`; `--json` gives `{"cts":true,"dsr":false,"ri":false,
+"dcd":true,"dtr":true,"rts":true}`. A note on stderr says when DTR/RTS would
+keep an ESP32-style board in reset or send it to download mode.
 
 ### Virtual port
 
@@ -421,7 +424,7 @@ full flashing recipe (`reset` + `pty --lock`).
 ```sh
 tether -d board0 pty -- minicom -D {}
 tether -d board0 pty --link /tmp/board0.pty
-tether -d board0 pty --lock -- esptool --port {} --before no_reset write_flash ...
+tether -d board0 pty --lock -- esptool --port {} --before no_reset --after no_reset write_flash ...
 ```
 
 ### Lifecycle
@@ -438,14 +441,18 @@ tether reset [OPTIONS]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--esp32` | — | esptool "classic" auto-reset preset (`dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0`) — leaves the chip in download mode. |
-| `--seq <SEQ>` | — | Custom sequence: space/comma-separated `dtr=0\|1`, `rts=0\|1`, `wait=<ms>` steps, executed in order. |
+| `--esp32-run` | — | Reset and run the application. Use it to reboot a board, and after flashing. |
+| `--esp32` | — | Reset into download mode, for flashing (esptool's sequence for boards with a USB-UART chip). |
+| `--esp32-usb` | — | Same, for the chip's built-in USB-Serial/JTAG port (ESP32-C3, S3, C6, …). |
+| `--seq <SEQ>` | — | Custom sequence: space/comma-separated `dtr=0\|1`, `rts=0\|1`, `wait=<ms>` steps, executed in order. `dtr=0\|1+rts=0\|1` changes both at the same instant. |
 
-Exactly one of `--esp32` / `--seq` is required. `--esp32` is shorthand for
-`--seq "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0"`.
+Exactly one of these is required. The daemon runs the sequence in one piece
+(60 s of waits at most), so its timing doesn't depend on the connection. Fails
+under `flow=hardware` if the sequence sets RTS.
 
 ```sh
-tether -d esp32 reset --esp32
+tether -d esp32 reset --esp32-run
+tether -d esp32 reset --seq "dtr=0+rts=1 wait=100 dtr=0+rts=0"
 ```
 
 #### `reconnect`

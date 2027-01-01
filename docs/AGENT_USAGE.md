@@ -316,7 +316,8 @@ tether -d <id> break --duration-ms 250    # send a BREAK pulse
 tether -d <id> dtr on                      # assert DTR
 tether -d <id> dtr off                     # deassert
 tether -d <id> rts on                      # assert RTS
-tether -d <id> lines                       # → CTS=1 DSR=0 RI=0 DCD=1
+tether -d <id> lines                       # → CTS=1 DSR=0 RI=0 DCD=1 DTR=1 RTS=1
+tether -d <id> reset --esp32-run           # reboot an ESP32 (don't hand-toggle dtr/rts)
 tether -d <id> disconnect                  # explicit close (parks port)
 tether -d <id> connect                     # release the hold, reopen
 tether -d <id> config                      # show live baud/framing/flow
@@ -324,7 +325,8 @@ tether -d <id> config --baud 921600        # change it live
 ```
 
 The Fd backend (PTYs, pipes) returns `-32007 unsupported_serial_op` for
-break / dtr / rts / lines.
+break / dtr / rts / lines / reset. On ESP32 boards DTR/RTS are reset and
+boot-mode pins, not flow control: see TROUBLESHOOTING.md before toggling them.
 
 ## Remote daemons (over a network)
 
