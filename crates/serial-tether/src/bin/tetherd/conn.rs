@@ -325,6 +325,7 @@ async fn dispatch(
         "send_break" => handlers::send_break(state, conn, params).await,
         "set_dtr" => handlers::set_dtr(state, conn, params).await,
         "set_rts" => handlers::set_rts(state, conn, params).await,
+        "drive_lines" => handlers::drive_lines(state, conn, params).await,
         "read_modem_status" => handlers::read_modem_status(state, conn, params).await,
         "disconnect_device" => handlers::disconnect_device(state, conn, params).await,
         "connect_device" => handlers::connect_device(state, conn, params).await,

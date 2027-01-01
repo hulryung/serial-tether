@@ -15,7 +15,31 @@ also apply.
   Such calls now return `-32011 not_initialized`, as PROTOCOL.md §6.1 always
   said. Clients that skipped `hello` on the Unix socket must now send it.
 
+### Added
+- **`tether reset --esp32-run` reboots an ESP32 into its application.** Until
+  now the only preset was `--esp32`, which leaves the chip in download mode;
+  there was no ready-made way to restart a board or to get it running again
+  after flashing through a virtual port.
+- **`tether reset --esp32-usb`** — download mode for the chip's built-in
+  USB-Serial/JTAG port (ESP32-C3, S3, C6, …), which needs its own sequence.
+- `--seq` accepts `dtr=1+rts=0` to change both lines at the same instant.
+- **`lines` also shows DTR and RTS** as currently driven, and says when they
+  would hold an ESP32-style board in reset or send it to download mode.
+- `drive_lines` RPC: runs a DTR/RTS sequence inside the daemon.
+
+### Changed
+- **`reset` is now timed by the daemon, in one piece.** It used to be one
+  request per line change, so a slow connection (`-s tcp://…`) could miss
+  download mode, another client could cut in, and killing `tether` half-way
+  could leave the board held in reset. Needs a `tetherd` of the same version.
+- **Setting RTS fails under hardware flow control** (`-32008`) instead of
+  seeming to work: the driver owns the line then. This covers `rts`, `reset`
+  and Ctrl-A R; run `tether config --flow none` first.
+
 ### Fixed
+- Ctrl-A D / R in `tether shell` toggle the real line state, not a guess that
+  went stale after `tether reset`; they, Ctrl-A B and Ctrl-A L also work with
+  `-d` on a multi-device daemon.
 - **`run` / `expect` no longer sit until the timeout although the output has
   arrived.** A wake-up landing between the buffer read and the wait was lost;
   with ~100 KB of output about 1 `run` in 10 was affected. Lock queueing had the

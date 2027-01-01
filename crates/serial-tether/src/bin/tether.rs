@@ -27,8 +27,8 @@ use tokio_util::codec::Framed;
 
 use tether_protocol::message::{ResponsePayload, RpcId};
 use tether_protocol::{
-    AttachParams, ExpectParams, HelloParams, LockParams, Message, NdjsonCodec, Notification,
-    Request, Response, RunParams, SendParams, UntilSpec,
+    AttachParams, DriveLinesParams, ExpectParams, HelloParams, LineStep, LockParams, Message,
+    NdjsonCodec, Notification, Request, Response, RunParams, SendParams, UntilSpec,
 };
 
 // `tether pty` is Unix-only (openpty/termios/signals) — see the big comment
@@ -141,7 +141,7 @@ the port; you attach as a client. You don't start or manage the daemon.
 Rules: one tool per virtual port (simultaneous readers split the byte stream);
 baud set by the tool on the virtual port is a no-op (real rate = daemon config);
 DTR/RTS can't traverse a PTY — reset the board first with
-`tether -d <id> reset --seq "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0"`.
+`tether -d <id> reset --esp32`, and restart it afterwards with `--esp32-run`.
 
 ## Pitfalls
 - No `-d` on a multi-device daemon → error. Always pass `-d <id>`.
@@ -468,7 +468,8 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Read the four input modem status lines (CTS / DSR / RI / DCD).
+    /// Read the modem status lines: inputs (CTS / DSR / RI / DCD) and the
+    /// current state of the outputs (DTR / RTS).
     Lines,
     /// Reset the board by driving a DTR/RTS sequence on the *real* port.
     ///
@@ -478,16 +479,29 @@ enum Cmd {
     /// flash with the tool's no-auto-reset option (e.g. esptool
     /// `--before no_reset`) pointed at `/tmp/tether-<id>.pty`.
     ///
-    /// Provide a preset (`--esp32`) or an explicit `--seq`. Line state `1` =
-    /// asserted, `0` = deasserted; `wait=<ms>` sleeps. Example (esptool classic):
-    ///   tether -d esp reset --seq "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0"
+    /// Give a preset or an explicit `--seq`. Line state `1` = asserted, `0` =
+    /// deasserted; `dtr=..+rts=..` changes both at once; `wait=<ms>` sleeps.
+    /// The daemon runs the whole sequence itself. Example:
+    ///   tether -d esp reset --esp32-run        # just reboot the board
+    ///   tether -d esp reset --seq "dtr=0+rts=1 wait=100 dtr=1+rts=0 wait=50 dtr=0"
+    ///
+    /// Not available under hardware flow control, which owns RTS.
     Reset {
-        /// esptool "classic" auto-reset sequence (leaves the chip in download mode).
-        #[arg(long)]
+        /// Reset into download mode, for flashing (esptool's sequence for
+        /// boards with a USB-UART chip).
+        #[arg(long, group = "how")]
         esp32: bool,
+        /// Reset and run the application. Also gets the chip out of download
+        /// mode after flashing.
+        #[arg(long, group = "how")]
+        esp32_run: bool,
+        /// Like `--esp32`, for the chip's built-in USB-Serial/JTAG port
+        /// (ESP32-C3, S3, C6, …).
+        #[arg(long, group = "how")]
+        esp32_usb: bool,
         /// Custom sequence: space/comma-separated steps `dtr=0|1`, `rts=0|1`,
-        /// `wait=<ms>`, executed in order on the real port.
-        #[arg(long)]
+        /// `dtr=0|1+rts=0|1`, `wait=<ms>`, executed in order on the real port.
+        #[arg(long, group = "how")]
         seq: Option<String>,
     },
 
@@ -1667,7 +1681,7 @@ where
         }
         Cmd::Shell { from } => {
             let session_id = attach(&mut framed, &mut next_id, &from, cli.device_id.as_deref(), "rw", "tether").await?;
-            shell_loop(framed, session_id).await?;
+            shell_loop(framed, session_id, cli.device_id.clone()).await?;
             return Ok(());
         }
         Cmd::Ports => {
@@ -1782,14 +1796,16 @@ where
             let v = call(&mut framed, &mut next_id, "read_modem_status", Value::Object(p)).await?;
             print_modem_status(&v, cli.json);
         }
-        Cmd::Reset { esp32, seq } => {
-            let spec = match (esp32, seq) {
-                (true, _) => "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0".to_string(),
-                (false, Some(s)) => s,
-                (false, None) => {
+        Cmd::Reset { esp32, esp32_run, esp32_usb, seq } => {
+            let spec = match seq {
+                Some(s) => s,
+                None if esp32 => RESET_ESP32_DOWNLOAD.to_string(),
+                None if esp32_run => RESET_ESP32_RUN.to_string(),
+                None if esp32_usb => RESET_ESP32_USB_DOWNLOAD.to_string(),
+                None => {
                     return Err(CliError::Connection(
-                        "tether reset: give a sequence — a preset (--esp32) or \
-                         --seq \"dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0\".\n\
+                        "tether reset: say how — --esp32-run (reboot), --esp32 or --esp32-usb \
+                         (download mode), or --seq \"dtr=0+rts=1 wait=100 dtr=0+rts=0\".\n\
                          (Line state 1=asserted, 0=deasserted; wait=<ms>.)"
                             .into(),
                     ));
@@ -2069,47 +2085,52 @@ where
     }
 }
 
-/// One step of a reset sequence.
-#[derive(Debug, Clone, PartialEq)]
-enum ResetStep {
-    /// Drive DTR (`true` = asserted).
-    Dtr(bool),
-    /// Drive RTS (`true` = asserted).
-    Rts(bool),
-    /// Sleep for N milliseconds.
-    Wait(u64),
-}
+/// esptool's "tight" sequence: release reset while GPIO0 is held low, so the
+/// ROM bootloader starts. Both lines always change together.
+const RESET_ESP32_DOWNLOAD: &str =
+    "dtr=0+rts=0 dtr=1+rts=1 dtr=0+rts=1 wait=100 dtr=1+rts=0 wait=50 dtr=0+rts=0";
+/// esptool's hard reset, with DTR released first: it is asserted from opening
+/// the port, and the auto-reset circuit ignores RTS while it is. Uses the
+/// longer pulse esptool picks for native-USB chips; it suits the others too.
+const RESET_ESP32_RUN: &str = "dtr=0+rts=0 rts=1 wait=200 rts=0";
+/// esptool's sequence for the built-in USB-Serial/JTAG port (C3, S3, C6, …).
+/// That peripheral decodes the lines itself and wants to pass through (1,1).
+const RESET_ESP32_USB_DOWNLOAD: &str =
+    "rts=0 dtr=0 wait=100 dtr=1 rts=0 wait=100 rts=1 dtr=0 rts=1 wait=100 dtr=0 rts=0";
 
 /// Parse a reset spec into steps. Space/comma/tab separated: `dtr=0|1`,
-/// `rts=0|1` (1 = asserted), `wait=<ms>`. Pure (no I/O) so it's unit-testable.
-fn parse_reset_steps(spec: &str) -> Result<Vec<ResetStep>, String> {
+/// `rts=0|1` (1 = asserted), `wait=<ms>`; `dtr=..+rts=..` sets both at once.
+fn parse_reset_steps(spec: &str) -> Result<Vec<LineStep>, String> {
     let mut steps = Vec::new();
     for step in spec.split([' ', ',', '\t', '\n']).filter(|s| !s.is_empty()) {
-        let (k, v) = step
-            .split_once('=')
-            .ok_or_else(|| format!("bad step {step:?} (want dtr=/rts=/wait=)"))?;
-        match k.trim() {
-            "wait" | "delay" | "sleep" | "ms" => {
-                let ms: u64 = v
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("bad wait value {v:?} in {step:?}"))?;
-                steps.push(ResetStep::Wait(ms));
+        let mut out = LineStep::default();
+        for part in step.split('+') {
+            let (k, v) = part
+                .split_once('=')
+                .ok_or_else(|| format!("bad step {step:?} (want dtr=/rts=/wait=)"))?;
+            let v = v.trim();
+            match k.trim() {
+                "wait" | "delay" | "sleep" | "ms" if !step.contains('+') => {
+                    let ms = v
+                        .parse()
+                        .map_err(|_| format!("bad wait value {v:?} in {step:?}"))?;
+                    out.wait_ms = Some(ms);
+                }
+                line @ ("dtr" | "rts") => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "1" | "on" | "high" | "true" | "assert" | "asserted" => true,
+                        "0" | "off" | "low" | "false" | "deassert" | "deasserted" => false,
+                        _ => return Err(format!("bad line state {v:?} in {step:?} (want 0 or 1)")),
+                    };
+                    let slot = if line == "dtr" { &mut out.dtr } else { &mut out.rts };
+                    if slot.replace(on).is_some() {
+                        return Err(format!("{line} given twice in {step:?}"));
+                    }
+                }
+                _ => return Err(format!("unknown step {step:?} (want dtr=/rts=/wait=)")),
             }
-            line @ ("dtr" | "rts") => {
-                let on = match v.trim().to_ascii_lowercase().as_str() {
-                    "1" | "on" | "high" | "true" | "assert" | "asserted" => true,
-                    "0" | "off" | "low" | "false" | "deassert" | "deasserted" => false,
-                    _ => return Err(format!("bad line state {v:?} in {step:?} (want 0 or 1)")),
-                };
-                steps.push(if line == "dtr" {
-                    ResetStep::Dtr(on)
-                } else {
-                    ResetStep::Rts(on)
-                });
-            }
-            _ => return Err(format!("unknown step {step:?} (want dtr=/rts=/wait=)")),
         }
+        steps.push(out);
     }
     if steps.is_empty() {
         return Err("empty reset sequence".into());
@@ -2117,9 +2138,10 @@ fn parse_reset_steps(spec: &str) -> Result<Vec<ResetStep>, String> {
     Ok(steps)
 }
 
-/// Execute a reset sequence on the device's real port via the existing
-/// `set_dtr` / `set_rts` control RPCs — works even while a virtual `pty` is
-/// bridging data (line control and data are independent).
+/// Run a reset sequence on the device's real port — works even while a
+/// virtual `pty` is bridging data. The daemon runs it in one go: timing doesn't
+/// depend on the connection to the daemon, and killing this client half-way
+/// can't leave the board held in reset.
 async fn run_reset_sequence<S>(
     framed: &mut Framed<S, NdjsonCodec>,
     next_id: &mut i64,
@@ -2130,28 +2152,24 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let steps = parse_reset_steps(spec).map_err(|e| CliError::Connection(format!("tether reset: {e}")))?;
-    for step in steps {
-        let (method, on) = match step {
-            ResetStep::Wait(ms) => {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                continue;
-            }
-            ResetStep::Dtr(on) => ("set_dtr", on),
-            ResetStep::Rts(on) => ("set_rts", on),
-        };
-        let mut p = serde_json::Map::new();
-        if let Some(d) = device_id {
-            p.insert("device_id".into(), json!(d));
-        }
-        p.insert("on".into(), json!(on));
-        call(framed, next_id, method, Value::Object(p)).await?;
-        let line = if method == "set_dtr" { "dtr" } else { "rts" };
-        eprintln!(
-            "tether: {line} {}",
-            if on { "asserted (1)" } else { "deasserted (0)" }
-        );
+    let p = DriveLinesParams { device_id: device_id.map(Into::into), steps };
+    match call(framed, next_id, "drive_lines", serde_json::to_value(p).unwrap()).await {
+        Ok(_) => Ok(()),
+        Err(e) if is_method_not_found(&e) => Err(CliError::Protocol(
+            "this tetherd is too old for `tether reset` — upgrade and restart it".into(),
+        )),
+        Err(e) => Err(e),
     }
-    Ok(())
+}
+
+/// What the output lines do to a board with ESP32-style auto-reset wiring, if
+/// it isn't simply left running.
+fn esp32_line_hint(dtr: bool, rts: bool) -> Option<&'static str> {
+    match (dtr, rts) {
+        (false, true) => Some("ESP32-style boards are held in reset with DTR=0 RTS=1"),
+        (true, false) => Some("ESP32-style boards enter download mode if reset with DTR=1 RTS=0"),
+        _ => None,
+    }
 }
 
 fn map_rpc_error(code: i32, msg: String, data: Option<Value>) -> CliError {
@@ -2234,7 +2252,11 @@ where
 /// The main async loop pulls stdin chunks, scans for the Ctrl-A escape, and
 /// sends keystrokes to the device as `send` RPCs. RAII guard restores the
 /// terminal mode on any exit path (including panic).
-async fn shell_loop<S>(framed: Framed<S, NdjsonCodec>, session_id: String) -> Result<(), CliError>
+async fn shell_loop<S>(
+    framed: Framed<S, NdjsonCodec>,
+    session_id: String,
+    device_id: Option<String>,
+) -> Result<(), CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2357,8 +2379,8 @@ where
 
     let mut next_id: i64 = 1_000_000;
     let mut escape_pending = false;
-    // Track DTR / RTS state locally so Ctrl-A D / R can toggle. Both lines
-    // are conventionally asserted on a freshly-opened port.
+    // Fallback for toggling with Ctrl-A D / R when the daemon is too old to
+    // report the lines. Both are conventionally asserted on a fresh port.
     let mut dtr_on = true;
     let mut rts_on = true;
 
@@ -2379,6 +2401,14 @@ where
         msg_tx.send(Message::Request(req)).is_ok()
     };
 
+    // Name this shell's device in `params`; a multi-device daemon insists.
+    let target = |mut params: Value| {
+        if let Some(d) = &device_id {
+            params["device_id"] = json!(d);
+        }
+        params
+    };
+
     let print_help = || {
         eprint!(
             "\r\n[Ctrl-A Q  : quit]\r\n\
@@ -2387,7 +2417,7 @@ where
              [Ctrl-A B  : send BREAK]\r\n\
              [Ctrl-A D  : toggle DTR]\r\n\
              [Ctrl-A R  : toggle RTS]\r\n\
-             [Ctrl-A L  : show modem status (CTS/DSR/RI/DCD)]\r\n\
+             [Ctrl-A L  : show modem status lines]\r\n\
              [Ctrl-A ?  : help]\r\n\
              [Ctrl-A ^A : send literal Ctrl-A]\r\n\r\n"
         );
@@ -2500,7 +2530,7 @@ where
                         let req = Request::new(
                             RpcId::Number(id),
                             "send_break",
-                            json!({"duration_ms": 250}),
+                            target(json!({"duration_ms": 250})),
                         );
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
@@ -2513,65 +2543,43 @@ where
                             None => eprint!("\r\n[break: timeout]\r\n"),
                         }
                     }
-                    b'd' | b'D' => {
+                    b'd' | b'D' | b'r' | b'R' => {
                         if !buffer.is_empty() {
                             let _ = send_bytes(&buffer, &mut next_id);
                             buffer.clear();
                         }
-                        dtr_on = !dtr_on;
+                        // Someone else may have moved the lines (`tether reset`,
+                        // another shell), so toggle what is really there.
                         let id = next_id; next_id += 1;
-                        let req = Request::new(
-                            RpcId::Number(id),
-                            "set_dtr",
-                            json!({"on": dtr_on}),
-                        );
+                        let req = Request::new(RpcId::Number(id), "read_modem_status", target(json!({})));
+                        let _ = msg_tx.send(Message::Request(req));
+                        if let Some(tether_protocol::message::ResponsePayload::Ok { result }) =
+                            recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await
+                        {
+                            dtr_on = result.get("dtr").and_then(|b| b.as_bool()).unwrap_or(dtr_on);
+                            rts_on = result.get("rts").and_then(|b| b.as_bool()).unwrap_or(rts_on);
+                        }
+                        let (name, method, on) = if matches!(b, b'd' | b'D') {
+                            ("DTR", "set_dtr", &mut dtr_on)
+                        } else {
+                            ("RTS", "set_rts", &mut rts_on)
+                        };
+                        let want = !*on;
+                        let id = next_id; next_id += 1;
+                        let req = Request::new(RpcId::Number(id), method, target(json!({"on": want})));
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
                             Some(tether_protocol::message::ResponsePayload::Ok { .. }) => {
-                                eprint!(
-                                    "\r\n[DTR: {}]\r\n",
-                                    if dtr_on { "asserted" } else { "deasserted" }
-                                );
+                                *on = want;
+                                eprint!("\r\n[{name}: {}]\r\n", if want { "asserted" } else { "deasserted" });
+                                if let Some(hint) = esp32_line_hint(dtr_on, rts_on) {
+                                    eprint!("[note: {hint}]\r\n");
+                                }
                             }
                             Some(tether_protocol::message::ResponsePayload::Err { error }) => {
-                                // Roll back local state — apply failed.
-                                dtr_on = !dtr_on;
-                                eprint!("\r\n[DTR error: {}]\r\n", error.message);
+                                eprint!("\r\n[{name} error: {}]\r\n", error.message);
                             }
-                            None => {
-                                dtr_on = !dtr_on;
-                                eprint!("\r\n[DTR: timeout]\r\n");
-                            }
-                        }
-                    }
-                    b'r' | b'R' => {
-                        if !buffer.is_empty() {
-                            let _ = send_bytes(&buffer, &mut next_id);
-                            buffer.clear();
-                        }
-                        rts_on = !rts_on;
-                        let id = next_id; next_id += 1;
-                        let req = Request::new(
-                            RpcId::Number(id),
-                            "set_rts",
-                            json!({"on": rts_on}),
-                        );
-                        let _ = msg_tx.send(Message::Request(req));
-                        match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
-                            Some(tether_protocol::message::ResponsePayload::Ok { .. }) => {
-                                eprint!(
-                                    "\r\n[RTS: {}]\r\n",
-                                    if rts_on { "asserted" } else { "deasserted" }
-                                );
-                            }
-                            Some(tether_protocol::message::ResponsePayload::Err { error }) => {
-                                rts_on = !rts_on;
-                                eprint!("\r\n[RTS error: {}]\r\n", error.message);
-                            }
-                            None => {
-                                rts_on = !rts_on;
-                                eprint!("\r\n[RTS: timeout]\r\n");
-                            }
+                            None => eprint!("\r\n[{name}: timeout]\r\n"),
                         }
                     }
                     b'l' | b'L' => {
@@ -2583,7 +2591,7 @@ where
                         let req = Request::new(
                             RpcId::Number(id),
                             "read_modem_status",
-                            json!({}),
+                            target(json!({})),
                         );
                         let _ = msg_tx.send(Message::Request(req));
                         match recv_response_for(id, &mut resp_rx, std::time::Duration::from_millis(2000)).await {
@@ -2591,8 +2599,9 @@ where
                                 let bit = |k: &str| result.get(k).and_then(|b| b.as_bool()).unwrap_or(false);
                                 let m = |b| if b { "1" } else { "0" };
                                 eprint!(
-                                    "\r\n[lines: CTS={} DSR={} RI={} DCD={}]\r\n",
-                                    m(bit("cts")), m(bit("dsr")), m(bit("ri")), m(bit("dcd"))
+                                    "\r\n[lines: CTS={} DSR={} RI={} DCD={}{}]\r\n",
+                                    m(bit("cts")), m(bit("dsr")), m(bit("ri")), m(bit("dcd")),
+                                    output_lines_suffix(&result)
                                 );
                             }
                             Some(tether_protocol::message::ResponsePayload::Err { error }) => {
@@ -2893,7 +2902,6 @@ fn hostname_best_effort() -> Option<String> {
 
 /// True when an RPC failed because the daemon doesn't know the method at all
 /// (`-32601`) — i.e. a `tetherd` older than this client feature.
-#[cfg(unix)]
 fn is_method_not_found(e: &CliError) -> bool {
     use tether_protocol::error::ErrorCode as E;
     matches!(e, CliError::Protocol(msg) if msg.starts_with(&format!("rpc {}: ", E::MethodNotFound.as_i32())))
@@ -3697,7 +3705,23 @@ fn print_modem_status(v: &Value, force_json: bool) {
     let ri = v.get("ri").and_then(|b| b.as_bool()).unwrap_or(false);
     let dcd = v.get("dcd").and_then(|b| b.as_bool()).unwrap_or(false);
     let mark = |b| if b { "1" } else { "0" };
-    println!("CTS={}  DSR={}  RI={}  DCD={}", mark(cts), mark(dsr), mark(ri), mark(dcd));
+    println!(
+        "CTS={}  DSR={}  RI={}  DCD={}{}",
+        mark(cts), mark(dsr), mark(ri), mark(dcd), output_lines_suffix(v)
+    );
+    if let (Some(dtr), Some(rts)) = (v["dtr"].as_bool(), v["rts"].as_bool()) {
+        if let Some(hint) = esp32_line_hint(dtr, rts) {
+            eprintln!("note: {hint}");
+        }
+    }
+}
+
+/// `"  DTR=1  RTS=0"`, or nothing if the daemon is too old to report them.
+fn output_lines_suffix(v: &Value) -> String {
+    match (v["dtr"].as_bool(), v["rts"].as_bool()) {
+        (Some(dtr), Some(rts)) => format!("  DTR={}  RTS={}", u8::from(dtr), u8::from(rts)),
+        _ => String::new(),
+    }
 }
 
 fn print_device_config(device: &Value, force_json: bool) {
@@ -3843,32 +3867,62 @@ mod tests {
         assert_eq!(paths, ["/dev/ttyUSB0", "/dev/ttyACM0"]);
     }
 
+    fn step(dtr: Option<bool>, rts: Option<bool>, wait_ms: Option<u64>) -> LineStep {
+        LineStep { dtr, rts, wait_ms }
+    }
+
+    /// A chip behind Espressif's two-transistor auto-reset circuit: EN is low
+    /// only for RTS without DTR, GPIO0 only for DTR without RTS. EN rises
+    /// slowly (RC), so GPIO0 is sampled at the next wait, not at the edge.
+    /// Returns the boots a sequence causes (`true` = download mode).
+    fn esp32_boots(spec: &str, mut dtr: bool, mut rts: bool) -> Vec<bool> {
+        let mut boots = Vec::new();
+        let mut in_reset = rts && !dtr;
+        let mut steps = parse_reset_steps(spec).unwrap();
+        steps.push(step(None, None, Some(100)));
+        for s in steps {
+            dtr = s.dtr.unwrap_or(dtr);
+            rts = s.rts.unwrap_or(rts);
+            if rts && !dtr {
+                in_reset = true;
+            } else if in_reset && s.wait_ms.is_some() {
+                in_reset = false;
+                boots.push(dtr && !rts);
+            }
+        }
+        assert!(!in_reset, "{spec}: left in reset");
+        assert!(!dtr && !rts, "{spec}: lines not left idle");
+        boots
+    }
+
     #[test]
-    fn parse_reset_steps_esp32_preset() {
-        let steps = parse_reset_steps("dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0").unwrap();
-        assert_eq!(
-            steps,
-            vec![
-                ResetStep::Dtr(false),
-                ResetStep::Rts(true),
-                ResetStep::Wait(100),
-                ResetStep::Dtr(true),
-                ResetStep::Rts(false),
-                ResetStep::Wait(50),
-                ResetStep::Dtr(false),
-            ]
-        );
+    fn esp32_presets_boot_the_right_mode_from_any_line_state() {
+        for (dtr, rts) in [(true, true), (false, false), (true, false), (false, true)] {
+            // The last boot is the one that counts: starting out held in
+            // reset, the first step already lets the chip go.
+            assert_eq!(esp32_boots(RESET_ESP32_RUN, dtr, rts).last(), Some(&false));
+            assert_eq!(esp32_boots(RESET_ESP32_DOWNLOAD, dtr, rts).last(), Some(&true));
+        }
+    }
+
+    #[test]
+    fn esp32_download_preset_switches_both_lines_together() {
+        let steps = parse_reset_steps(RESET_ESP32_DOWNLOAD).unwrap();
+        assert!(steps.iter().all(|s| s.dtr.is_some() == s.rts.is_some()), "{steps:?}");
     }
 
     #[test]
     fn parse_reset_steps_accepts_aliases_and_separators() {
         // commas, on/off/high/low, and wait aliases all work.
-        let steps = parse_reset_steps("rts=on,delay=10,rts=off").unwrap();
         assert_eq!(
-            steps,
-            vec![ResetStep::Rts(true), ResetStep::Wait(10), ResetStep::Rts(false)]
+            parse_reset_steps("rts=on,delay=10,dtr=1+rts=off").unwrap(),
+            vec![
+                step(None, Some(true), None),
+                step(None, None, Some(10)),
+                step(Some(true), Some(false), None),
+            ]
         );
-        assert_eq!(parse_reset_steps("dtr=low").unwrap(), vec![ResetStep::Dtr(false)]);
+        assert_eq!(parse_reset_steps("dtr=low").unwrap(), vec![step(Some(false), None, None)]);
     }
 
     #[test]
@@ -3878,6 +3932,8 @@ mod tests {
         assert!(parse_reset_steps("dtr=maybe").is_err()); // bad state
         assert!(parse_reset_steps("wait=soon").is_err()); // bad ms
         assert!(parse_reset_steps("cts=1").is_err()); // unknown line
+        assert!(parse_reset_steps("dtr=1+wait=5").is_err()); // '+' is for lines
+        assert!(parse_reset_steps("dtr=1+dtr=0").is_err()); // same line twice
     }
 
     #[test]

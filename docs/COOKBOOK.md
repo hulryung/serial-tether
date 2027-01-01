@@ -427,15 +427,18 @@ stream, and with the board actually entering download mode.
 
 ```sh
 # 1. Reset the board into download mode — on the REAL port, not the PTY:
-tether -d a35 reset --esp32
+tether -d a35 reset --esp32        # --esp32-usb on the chip's built-in USB port
 # or, for other wirings, an explicit sequence:
-tether -d a35 reset --seq "dtr=0 rts=1 wait=100 dtr=1 rts=0 wait=50 dtr=0"
+tether -d a35 reset --seq "dtr=0+rts=1 wait=100 dtr=1+rts=0 wait=50 dtr=0"
 
 # 2. Flash against the virtual port, exclusive-locked, tool's auto-reset OFF:
-tether -d a35 pty --lock -- esptool --port {} --before no_reset write_flash 0x0 firmware.bin
+tether -d a35 pty --lock -- esptool --port {} --before no_reset --after no_reset write_flash 0x0 firmware.bin
+
+# 3. Leave download mode and run the new firmware:
+tether -d a35 reset --esp32-run
 ```
 
-**Why the two-step dance:** a PTY carries data only — **no modem control
+**Why the separate resets:** a PTY carries data only — **no modem control
 lines and no real baud rate** (measured: macOS PTYs return `ENOTTY` for every
 modem-control ioctl on both ends of the pair; this is an OS limitation, not a
 tether bug). A flasher's usual DTR/RTS auto-reset therefore can't reach the

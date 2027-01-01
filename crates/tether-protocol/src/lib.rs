@@ -11,8 +11,8 @@ pub use error::{ErrorCode, ProtocolError};
 pub use message::{
     AckResult, AttachParams, AttachResult, BufferInfo, CancelParams, CancelResult, ClientInfo,
     ConnectDeviceResult, DataNotify, DetachParams, DeviceInfo, DeviceNotify, DeviceStatus,
-    DeviceSummary, DeviceTarget, DisconnectDeviceResult, ExpectMatch, ExpectParams, ExpectResult,
-    HelloParams, HelloResult, LagNotify, ListDevicesResult, ListPortsResult, LockNotify,
+    DeviceSummary, DeviceTarget, DisconnectDeviceResult, DriveLinesParams, ExpectMatch, ExpectParams,
+    ExpectResult, HelloParams, HelloResult, LagNotify, LineStep, ListDevicesResult, ListPortsResult, LockNotify,
     LockParams, LockResult, Message, Notification, PortInfo, ReadModemStatusResult,
     ReconnectParams, ReconnectResult, Request, Response, RunParams, RunResult, SendBreakParams,
     SendParams, SendResult, SessionInfo, SessionNotify, SetDeviceParams, SetDeviceResult,

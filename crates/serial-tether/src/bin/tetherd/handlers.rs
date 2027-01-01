@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use tether_protocol::message::LockState;
 use tether_protocol::{
     AckResult, AttachParams, AttachResult, BufferInfo, ConnectDeviceResult, DetachParams,
-    DeviceInfo, DeviceSummary, DeviceTarget, DisconnectDeviceResult, ExpectMatch, ExpectParams,
-    HelloParams, HelloResult, ListDevicesResult, ListPortsResult, LockParams, LockResult,
+    DeviceInfo, DeviceSummary, DeviceTarget, DisconnectDeviceResult, DriveLinesParams, ExpectMatch,
+    ExpectParams, HelloParams, HelloResult, ListDevicesResult, ListPortsResult, LockParams, LockResult,
     PortInfo, ProtocolError, ReadModemStatusResult, RunParams, SendBreakParams, SendParams,
     SendResult, SetDeviceParams, SetDeviceResult, SetLineParams, StatusResult, UnlockParams,
     UnlockResult,
@@ -691,6 +691,9 @@ fn ctrl_io_to_proto(e: std::io::Error) -> ProtocolError {
         std::io::ErrorKind::NotConnected => {
             ProtocolError::new(ErrorCode::DeviceDisconnected).with_message(e.to_string())
         }
+        std::io::ErrorKind::InvalidInput => {
+            err_with(ErrorCode::InvalidSerialSetting, e.to_string())
+        }
         _ => err_with(ErrorCode::InternalError, e.to_string()),
     }
 }
@@ -740,6 +743,35 @@ pub async fn set_rts(
     Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
 }
 
+/// Upper bound on a `drive_lines` sequence: other control requests and writes
+/// to the device queue behind it.
+const MAX_LINE_SEQUENCE_MS: u64 = 60_000;
+
+pub async fn drive_lines(
+    state: &DaemonState,
+    _conn: &ConnState,
+    params: Option<Value>,
+) -> Result<Value, ProtocolError> {
+    let p: DriveLinesParams = parse_params(params)?;
+    let device = state.resolve_device(p.device_id.as_deref())?;
+    if p.steps.is_empty() {
+        return Err(err_with(ErrorCode::InvalidParams, "steps must not be empty"));
+    }
+    let total = p.steps.iter().fold(0u64, |t, s| t.saturating_add(s.wait_ms.unwrap_or(0)));
+    if total > MAX_LINE_SEQUENCE_MS {
+        return Err(err_with(
+            ErrorCode::InvalidParams,
+            format!("waits add up to {total} ms; the limit is {MAX_LINE_SEQUENCE_MS}"),
+        ));
+    }
+    device
+        .serial_control
+        .drive_lines(p.steps)
+        .await
+        .map_err(ctrl_io_to_proto)?;
+    Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
+}
+
 pub async fn read_modem_status(
     state: &DaemonState,
     _conn: &ConnState,
@@ -757,6 +789,8 @@ pub async fn read_modem_status(
         dsr: status.dsr,
         ri: status.ri,
         dcd: status.dcd,
+        dtr: Some(status.dtr),
+        rts: Some(status.rts),
     })
     .unwrap())
 }

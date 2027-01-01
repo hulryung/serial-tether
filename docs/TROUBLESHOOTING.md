@@ -370,8 +370,37 @@ no-auto-reset option pointed at the virtual port:
 
 ```sh
 tether -d <id> reset --esp32                                   # or a custom --seq
-tether -d <id> pty --lock -- esptool --port {} --before no_reset write_flash ...
+tether -d <id> pty --lock -- esptool --port {} --before no_reset --after no_reset write_flash ...
+tether -d <id> reset --esp32-run                               # leave download mode, run the app
 ```
+
+### ESP32: the board hangs or lands in download mode after touching DTR/RTS
+
+ESP32 dev boards don't use RTS/DTR for flow control. Two transistors turn them
+into reset and boot-mode pins:
+
+| DTR | RTS | Board |
+|---|---|---|
+| 0 | 0 | runs |
+| 1 | 1 | runs (the usual state right after the port is opened) |
+| 0 | 1 | **held in reset** |
+| 1 | 0 | runs, but the next reset enters **download mode** |
+
+(`1` = asserted, as in `tether dtr on`.) So from the usual state a single
+`tether dtr off` freezes the board, and `rts on` / `rts off` does nothing
+while DTR is asserted. `tether lines` shows where the lines are.
+
+**Fix:** `tether reset --esp32-run` restarts the application and leaves both
+lines idle, whatever state they were in.
+
+**Leave flow control at `none`.** These boards don't wire RTS/CTS for flow
+control. With `flow=hardware`, writes stall because CTS never arrives, and the
+driver moves RTS on its own, which can reset the board. `tether reset` and
+`tether rts` refuse to run in that mode.
+
+Boards with RTS wired straight to EN (no transistors) are held in reset for as
+long as RTS is asserted, so they stay off after the port opens until
+`tether rts off`.
 
 ### Stale `/tmp/tether-*.pty` link (and `.pty.pid`) after `kill -9`
 
@@ -414,7 +443,8 @@ the device.
 carry.
 
 **Fix:** `tether reset --esp32` on the real port, then esptool with
-`--before no_reset` against the virtual port. See
+`--before no_reset --after no_reset` against the virtual port, then
+`tether reset --esp32-run` to start the new firmware. See
 [docs/COOKBOOK.md](COOKBOOK.md) for the full recipe.
 
 ## Daemon lifecycle
