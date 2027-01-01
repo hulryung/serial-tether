@@ -66,6 +66,8 @@ board is still booting, waits for a login, or runs at another baud rate. See
 
 ## Working side by side
 
+![The agent's command appears in your terminal; the agent gets only its output and exit status](../assets/usage-model.png)
+
 - You see everything the agent types and everything it gets back. Around its
   commands you also see short `TETHER…` lines: that is how `exec` finds the end of
   the output and the exit status. The agent doesn't get those.

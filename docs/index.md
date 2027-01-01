@@ -45,6 +45,8 @@ elbowing the human out**. The daemon takes ownership of `/dev/ttyUSB0` once;
 from there, AI agents, humans, and scripts/CI all share the same port at the
 same time — see [OVERVIEW](/OVERVIEW) for the full mental model.
 
+![Without tether one program holds the port; with tether you, an AI agent and scripts use it at once](../assets/why.png)
+
 ## Install
 
 All four paths give you the same two binaries: `tetherd` (daemon) and
@@ -93,40 +95,31 @@ machine: `tetherd -D /dev/ttyUSB0 --tcp`. The
 
 ## Demo
 
-Two humans in their own `tether` shells, attached to the same daemon on a
-single serial port. Every byte the device emits is broadcast to every
-session — `screen -x` for a U-Boot prompt.
+You type in one terminal while an AI agent runs commands on the same port. You
+see what it does, and it can read what you did.
 
-<AsciinemaPlayer src="/dual_shell_demo.cast" auto-play />
+<AsciinemaPlayer src="/split_demo.cast" :rows="26" :cols="112" auto-play />
 
-<details>
-<summary>More flavors — same idea, different right-pane</summary>
+### For people
 
-### CLI + shell
+Run `tether` in a second terminal and it joins the first. `status` shows who is
+connected, `log` what the board printed.
 
-Human in a `tether` shell on the left; on the right, a scripter running
-one-shot `tether run` / `ports` / `config` from another terminal. The
-scripter's commands echo live into the human's pane.
+<AsciinemaPlayer src="/dual_shell_demo.cast" :rows="26" :cols="112" />
 
-<AsciinemaPlayer src="/cli_demo.cast" />
+### For AI agents and scripts
 
-### Agent + shell
+`exec` prints the output and exits with the command's status. `--json` and clear
+timeouts make it easy to build on.
 
-Same setup, but the right pane is an LLM/agent calling `tether --json run`
-for transactional RPCs, plus a live `tether config --baud` toward the end.
+<AsciinemaPlayer src="/cli_demo.cast" :rows="26" :cols="92" />
 
-<AsciinemaPlayer src="/split_demo.cast" />
+### Several boards
 
-</details>
+One `tetherd` can own several ports. Pick a board with `-d`; each has its own log
+and its own queue.
 
-<details>
-<summary>Multiple boards on one daemon (v0.8) — different concept</summary>
+<AsciinemaPlayer src="/multi_device_demo.cast" :rows="28" :cols="92" />
 
-One `tetherd` process owns N serial ports. Clients address each by an
-operator-chosen id (`tether -d board0`, `tether -d board1`), with per-device
-baud / parity / etc. inline in `-D`. Each device has its own ring buffer,
-writer lock, and event broadcast — traffic stays isolated.
-
-<AsciinemaPlayer src="/multi_device_demo.cast" />
-
-</details>
+These are real recordings. The boards are NuttX in its simulator and a Linux
+shell, and the agent's commands are scripted.
