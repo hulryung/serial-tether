@@ -1805,6 +1805,15 @@ fn survives_accept_error_under_fd_exhaustion() {
     // the flood — leaving the socket file behind but nothing listening on
     // it. Confirm the daemon is still up and serving by round-tripping a
     // real RPC.
+    //
+    // Retry for a while: the daemon may still be working through the queued
+    // flood, short of fds. macOS then drops the connection accept() failed on
+    // (Linux leaves it queued), and that can be ours. A daemon that is gone
+    // never answers, so this still catches the crash.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tether_exit(&d, &["status"]).0 != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let v = tether_json(&d, &["status"]);
     assert_eq!(
         v.get("device").and_then(|dv| dv.get("path")).and_then(|s| s.as_str()),
