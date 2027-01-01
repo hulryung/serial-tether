@@ -17,34 +17,52 @@ use tether_protocol::{
 use tether_protocol::error::ErrorCode;
 
 use crate::conn::ConnState;
+use crate::console;
 use crate::serial::{
-    DataBits as SerialDataBits, FlowControl as SerialFlow, Parity as SerialParity, SerialConfig,
+    DataBits as SerialDataBits, FlowControl as SerialFlow, Parity as SerialParity,
     StopBits as SerialStopBits,
 };
 use crate::session::{FlowControl, SessionMode};
 use crate::state::DaemonState;
 
-/// Read a snapshot of the shared serial config and convert it into a wire
-/// `DeviceInfo`. Used by `hello`, `status`, and `set_device`. Phase 2 will
-/// thread the device id through here; for now it stays None.
-fn device_info_from(
-    cfg: &SerialConfig,
-    connected: bool,
-    console: &crate::state::ConsolePersonality,
-) -> DeviceInfo {
+/// The wire `DeviceInfo` for a device as it is right now.
+fn device_info(dev: &crate::state::Device) -> DeviceInfo {
+    let connected = dev.state.lock().connected;
+    let cfg = dev.config.lock().clone();
+    let (detected_shell, detected_prompt) = detect_console(dev);
     DeviceInfo {
-        path: cfg.path.clone(),
+        path: cfg.path,
         baud: cfg.baud,
         data_bits: cfg.data_bits.as_u8(),
         parity: cfg.parity.as_str().into(),
         stop_bits: cfg.stop_bits.as_u8(),
         flow_control: cfg.flow_control.as_str().into(),
         connected,
-        id: None,
-        shell: console.shell.clone(),
-        prompt: console.prompt.clone(),
-        newline: console.newline.clone(),
+        id: Some(dev.id.clone()),
+        shell: dev.console.shell.clone(),
+        prompt: dev.console.prompt.clone(),
+        newline: dev.console.newline.clone(),
+        detected_shell,
+        detected_prompt,
     }
+}
+
+/// `(shell, prompt)` recognised from recent output, each only where the
+/// operator didn't configure it.
+fn detect_console(dev: &crate::state::Device) -> (Option<String>, Option<String>) {
+    if dev.console.shell_configured && dev.console.prompt.is_some() {
+        return (None, None);
+    }
+    let recent = dev.buffer.peek_before(u64::MAX, console::LOOK_BACK);
+    let found = {
+        let mut last = dev.last_seen_console.lock();
+        *last = console::detect(&strip_ansi_bytes(&recent)).or_before(&last);
+        last.clone()
+    };
+    (
+        found.shell.filter(|_| !dev.console.shell_configured).map(String::from),
+        found.prompt.filter(|_| dev.console.prompt.is_none()),
+    )
 }
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -121,9 +139,7 @@ pub async fn hello(
         .get(&state.default_device)
         .expect("default device always present");
     let (head, tail) = dev.buffer.snapshot_seqs();
-    let device_connected = dev.state.lock().connected;
-    let mut device = device_info_from(&dev.config.lock(), device_connected, &dev.console);
-    device.id = Some(dev.id.clone());
+    let device = device_info(dev);
     let result = HelloResult {
         server_version: SERVER_VERSION.to_string(),
         protocol_version: tether_protocol::PROTOCOL_VERSION.to_string(),
@@ -354,10 +370,8 @@ pub async fn status(
     let mut device_rows: Vec<DeviceStatus> = Vec::with_capacity(state.devices.len());
     for dev in state.devices.values() {
         let (head, tail) = dev.buffer.snapshot_seqs();
-        let connected = dev.state.lock().connected;
         let explicitly_disconnected = dev.state.lock().explicitly_disconnected;
-        let mut info = device_info_from(&dev.config.lock(), connected, &dev.console);
-        info.id = Some(dev.id.clone());
+        let info = device_info(dev);
         let holder = dev.lock.holder.lock().as_ref().map(|h| h.session_id.clone());
         // Filter the global session list down to ones bound to this device.
         let dev_id = dev.id.clone();
@@ -387,10 +401,7 @@ pub async fn status(
         .get(&state.default_device)
         .expect("default device always present");
     let (head, tail) = default_dev.buffer.snapshot_seqs();
-    let device_connected = default_dev.state.lock().connected;
-    let mut device =
-        device_info_from(&default_dev.config.lock(), device_connected, &default_dev.console);
-    device.id = Some(default_dev.id.clone());
+    let device = device_info(default_dev);
     let holder = default_dev.lock.holder.lock().as_ref().map(|h| h.session_id.clone());
     let result = StatusResult {
         device,
@@ -610,9 +621,7 @@ pub async fn set_device(
             _ => err_with(ErrorCode::InvalidSerialSetting, e.to_string()),
         })?;
 
-    let device_connected = target.state.lock().connected;
-    let mut device = device_info_from(&target.config.lock(), device_connected, &target.console);
-    device.id = Some(target.id.clone());
+    let device = device_info(&target);
 
     // Notify all attached clients about the live config change so UIs can
     // refresh without polling. Mirrors the existing connect/disconnect
@@ -652,6 +661,7 @@ pub async fn list_devices(
         .map(|d| {
             let cfg = d.config.lock().clone();
             let st = d.state.lock().clone();
+            let (detected_shell, detected_prompt) = detect_console(d);
             DeviceSummary {
                 id: d.id.clone(),
                 path: cfg.path,
@@ -665,6 +675,8 @@ pub async fn list_devices(
                 shell: d.console.shell.clone(),
                 prompt: d.console.prompt.clone(),
                 newline: d.console.newline.clone(),
+                detected_shell,
+                detected_prompt,
             }
         })
         .collect();
@@ -807,10 +819,7 @@ pub async fn disconnect_device(
         .disconnect()
         .await
         .map_err(ctrl_io_to_proto)?;
-    let device_connected = device.state.lock().connected;
-    let mut info = device_info_from(&device.config.lock(), device_connected, &device.console);
-    info.id = Some(device.id.clone());
-    Ok(serde_json::to_value(DisconnectDeviceResult { device: info }).unwrap())
+    Ok(serde_json::to_value(DisconnectDeviceResult { device: device_info(&device) }).unwrap())
 }
 
 pub async fn connect_device(
@@ -820,21 +829,19 @@ pub async fn connect_device(
 ) -> Result<Value, ProtocolError> {
     let p: DeviceTarget = parse_params(params)?;
     let device = state.resolve_device(p.device_id.as_deref())?;
+    // Subscribe before asking: the port may reopen before we get to wait.
+    let waiter = device.reconnected.notified();
     device
         .serial_control
         .connect()
         .await
         .map_err(ctrl_io_to_proto)?;
     // Wait briefly for the reopen so the response reflects the result.
-    let waiter = device.reconnected.notified();
-    tokio::pin!(waiter);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(2000), waiter).await;
-    let device_connected = device.state.lock().connected;
-    let mut info = device_info_from(&device.config.lock(), device_connected, &device.console);
-    info.id = Some(device.id.clone());
+    let info = device_info(&device);
     Ok(serde_json::to_value(ConnectDeviceResult {
+        connected: info.connected,
         device: info,
-        connected: device_connected,
     })
     .unwrap())
 }
@@ -1060,6 +1067,7 @@ async fn expect_loop(
         None
     };
 
+    let failure_limit = max_output_bytes.unwrap_or(u64::MAX).min(MAX_FAILURE_OUTPUT);
     let started = Instant::now();
     let mut accumulated: Vec<u8> = Vec::new();
     let mut cursor = from_seq;
@@ -1073,6 +1081,22 @@ async fn expect_loop(
         Vec::new()
     };
 
+    // What a caller gets to see of the output before a match or a failure:
+    // echo removed, and only the last `max_output_bytes`. Returns the original
+    // length when something was cut off.
+    let presentable = |mut out: Vec<u8>, limit: Option<u64>| -> (Vec<u8>, Option<u64>) {
+        if let Some(echo) = strip_echo {
+            out = strip_leading_echo(&out, echo);
+        }
+        match limit {
+            Some(limit) if out.len() as u64 > limit => {
+                let len = out.len();
+                (out.split_off(len - limit as usize), Some(len as u64))
+            }
+            _ => (out, None),
+        }
+    };
+
     loop {
         let (chunk, new_cursor, _lag) = device.buffer.read_from(cursor);
         cursor = new_cursor;
@@ -1080,10 +1104,11 @@ async fn expect_loop(
             accumulated.extend_from_slice(&chunk);
         }
 
-        let haystack: Vec<u8> = if strip_ansi {
-            strip_ansi_bytes(&[split_escape.as_slice(), &accumulated].concat())
+        // `offsets[i]` is where `haystack[i]` sits in the unstripped bytes.
+        let (haystack, offsets) = if strip_ansi {
+            strip_ansi_mapped(&[split_escape.as_slice(), &accumulated].concat())
         } else {
-            accumulated.clone()
+            (accumulated.clone(), Vec::new())
         };
 
         let m = if let Some(re) = &regex {
@@ -1093,43 +1118,46 @@ async fn expect_loop(
         };
 
         if let Some((start, end)) = m {
-            let mut before_bytes = haystack[..start].to_vec();
-            if let Some(echo) = strip_echo {
-                before_bytes = strip_leading_echo(&before_bytes, echo);
-            }
-            let original_len = before_bytes.len();
-            let truncated = match max_output_bytes {
-                Some(limit) if (original_len as u64) > limit => {
-                    let keep = limit as usize;
-                    let cut = original_len - keep;
-                    before_bytes = before_bytes[cut..].to_vec();
-                    true
-                }
-                _ => false,
+            let (before, original_bytes) =
+                presentable(haystack[..start].to_vec(), max_output_bytes);
+            // Seq just past the first `n` bytes of the haystack. Counted from
+            // what was really read: `from_seq` may have been evicted already.
+            let base = cursor - accumulated.len() as u64;
+            let seq_after = |n: usize| {
+                let raw = match n.checked_sub(1) {
+                    None => 0,
+                    Some(last) if strip_ansi => offsets[last] + 1 - split_escape.len(),
+                    Some(_) => n,
+                };
+                base + raw as u64
             };
-            let match_text = String::from_utf8_lossy(&haystack[start..end]).to_string();
             return Ok(ExpectMatch {
                 matched: true,
-                match_text,
-                before: b64_encode(&before_bytes),
-                match_seq: from_seq + start as u64,
-                end_seq: from_seq + end as u64,
-                truncated,
-                original_bytes: if truncated { Some(original_len as u64) } else { None },
+                match_text: String::from_utf8_lossy(&haystack[start..end]).to_string(),
+                before: b64_encode(&before),
+                match_seq: seq_after(start),
+                end_seq: seq_after(end),
+                truncated: original_bytes.is_some(),
+                original_bytes,
             });
         }
 
         if accumulated.len() as u64 > max_bytes {
-            return Err(err(ErrorCode::BufferOverflow));
+            return Err(err(ErrorCode::BufferOverflow).with_data(failure_data(
+                &accumulated,
+                presentable(haystack, Some(failure_limit)),
+                [from_seq, cursor],
+            )));
         }
 
         if let Some(to) = timeout {
             let elapsed = started.elapsed();
             if elapsed >= to {
-                return Err(err(ErrorCode::Timeout).with_data(json!({
-                    "buffered": b64_encode(&accumulated),
-                    "buffered_seq_range": [from_seq, cursor]
-                })));
+                return Err(err(ErrorCode::Timeout).with_data(failure_data(
+                    &accumulated,
+                    presentable(haystack, Some(failure_limit)),
+                    [from_seq, cursor],
+                )));
             }
             let remain = to - elapsed;
             let _ = tokio::time::timeout(remain, device.buffer.wait_past(cursor)).await;
@@ -1137,6 +1165,27 @@ async fn expect_loop(
             device.buffer.wait_past(cursor).await;
         }
     }
+}
+
+/// Most output a failed `expect`/`run` hands back. The error has to fit in one
+/// NDJSON line (1 MiB), and carries the output twice, in base64.
+const MAX_FAILURE_OUTPUT: u64 = 256 * 1024;
+
+/// `error.data` for an `expect`/`run` that gave up: the raw bytes, and the same
+/// `before` / `truncated` / `original_bytes` a match would have returned.
+fn failure_data(raw: &[u8], shown: (Vec<u8>, Option<u64>), seq_range: [u64; 2]) -> Value {
+    let (before, original_bytes) = shown;
+    let skip = raw.len().saturating_sub(MAX_FAILURE_OUTPUT as usize);
+    let mut data = json!({
+        "buffered": b64_encode(&raw[skip..]),
+        "buffered_seq_range": [seq_range[0], seq_range[1]],
+        "before": b64_encode(&before),
+        "truncated": original_bytes.is_some(),
+    });
+    if let Some(n) = original_bytes {
+        data["original_bytes"] = json!(n);
+    }
+    data
 }
 
 fn find_substring(hay: &[u8], needle: &[u8]) -> Option<(usize, usize)> {
@@ -1185,7 +1234,13 @@ fn unfinished_escape(bytes: &[u8]) -> &[u8] {
 
 /// Strip CSI escapes plus single-character ESC sequences.
 fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
+    strip_ansi_mapped(input).0
+}
+
+/// `strip_ansi_bytes`, plus the index in `input` of every byte kept.
+fn strip_ansi_mapped(input: &[u8]) -> (Vec<u8>, Vec<usize>) {
     let mut out = Vec::with_capacity(input.len());
+    let mut offsets = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
         if input[i] == 0x1b {
@@ -1203,9 +1258,10 @@ fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
             continue;
         }
         out.push(input[i]);
+        offsets.push(i);
         i += 1;
     }
-    out
+    (out, offsets)
 }
 
 /// If `before` starts with an echo of `echo` (the bytes just sent), strip it.

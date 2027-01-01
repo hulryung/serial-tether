@@ -8,7 +8,55 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+One way in for people (`tether`) and one for scripts and AI agents
+(`tether exec`), without having to know what is on the other end.
+
+### Upgrading
+- **Restart `tetherd` after upgrading.** Console detection and the output kept on
+  a timeout are in the daemon.
+- **Usage errors now exit 1**, as documented. Until now a bad flag exited 2
+  (`protocol`) and a missing `-u` or reset sequence exited 3 (`connection`).
+- **The text output of `tether status` changed.** `--json` only gained fields.
+- **`exec` and `run` now print the output received before a timeout** on stdout.
+- **`exec` on a `shell=none` device that has `prompt=` now runs** instead of being
+  refused.
+
+### Added
+- **The console is recognised from its output.** NuttX and U-Boot no longer need
+  `shell=`, and `exec` also works at consoles that only have a prompt (ESP-IDF,
+  Zephyr, vendor monitors). Those report no status: exit 8, `exit_code: null`.
+- **`tether log`** prints what the device has output so far, including what came
+  before you looked.
+- **Commands find an open `tether /dev/ttyUSB0`.** If nothing listens at the
+  default socket, they join the only other daemon you have running.
+- **Failures with `--json` are JSON too**: `{"error": "timeout", "message": …}`,
+  with the output so far for `timeout` and `buffer_overflow`. The `error` field
+  tells a tether failure from a device command that exits with the same number.
+- `expect --from-seq`, to not miss a reply between `send` and `expect`.
+- `TETHER_SOCKET` and `TETHER_DEVICE` environment variables.
+- `run` without `-u` waits for the prompt the console is at and presses Enter
+  itself.
+- Protocol: `detected_shell` / `detected_prompt` on devices; `before`, `truncated`
+  and `original_bytes` in the error data of `timeout` and `buffer_overflow`.
+
+### Changed
+- `tether --help` is one short page, grouped by who needs what.
+- `tether agents` is one page that starts with `exec`. The README and the agent
+  setup guide are rewritten the same way.
+- `exec`, `run`, `send`, `expect`, `log` and anything with `--json` never prompt
+  for a port or device, so agents don't need `TETHER_NONINTERACTIVE`.
+
+### Fixed
+- **A second `tetherd` on the same socket took it away from the first one.** It
+  now refuses to start. The socket file is also removed on Ctrl-C and SIGTERM.
+- **The interactive shell stayed open and silent after the daemon died.** It now
+  ends, and it says so when the device didn't accept what you typed.
+- `match_seq` and `end_seq` were off when the output had ANSI escapes.
+- `connect` waited about 2 s even when the port had opened at once.
+- `sync` returned the prompt with its colour codes, so it didn't match when used
+  as a pattern.
+- `-D` with settings or an id (`-D board=/dev/ttyUSB0,baud=9600`) didn't find a
+  daemon that already had the port.
 
 ## [0.12.1] — 2027-01-01
 

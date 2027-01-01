@@ -40,7 +40,7 @@ brew install hulryung/tether/serial-tether
 cargo install serial-tether
 
 # Pre-built binaries via curl (no dependencies)
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/hulryung/serial-tether/releases/download/v0.9.3/serial-tether-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/hulryung/serial-tether/releases/latest/download/serial-tether-installer.sh | sh
 ```
 
 All three install both `tetherd` and `tether`. Confirm with `tether --version`.
@@ -72,11 +72,12 @@ tether -b 9600 -D /dev/ttyUSB0        # same, with an explicit baud
 > opens). `tether`'s own picker already filters the `tty.*` duplicate out;
 > if you're typing a path by hand, use `cu.*`.
 
-This is fine for a quick poke. For anything you'll come back to — multiple
-terminals, a script running alongside your interactive session, an agent —
-set up the long-lived daemon below instead.
+While that terminal is open, other `tether` commands join it by themselves: run
+`tether exec "uname -a"` or `tether tail` in a second terminal, or let an AI
+agent do it. When you quit, the port is released and they lose it too. To keep
+it available all the time, run the long-lived daemon below.
 
-## The long-lived daemon (recommended setup)
+## The long-lived daemon
 
 Start `tetherd` once, in its own terminal, and leave it running:
 
@@ -85,7 +86,7 @@ tetherd -D /dev/ttyUSB0 -b 115200
 ```
 
 ```
-Serial Tether 0.10.0
+Serial Tether 0.12.1
   device     /dev/ttyUSB0 @ 115200 baud
   framing    8N1 flow=none
   buffer     64 KiB
@@ -109,12 +110,11 @@ tether exec "uname -a"                 # one-shot, from a script or agent
 ```
 
 Why bother with a separate daemon instead of always using the zero-config
-form? Because the zero-config daemon dies with the client that spawned it —
-fine for a quick poke, useless for "leave a log running while I also run a
-flash script and let an agent poke at it." The long-lived daemon is what
-makes all three coexist.
+form? Because the zero-config daemon ends with the terminal that started it. The
+long-lived one keeps collecting the log, and keeps serving scripts and agents,
+while you come and go.
 
-## The four everyday commands
+## The everyday commands
 
 ### `shell` — interactive, for you
 
@@ -158,11 +158,21 @@ alone for a clean log:
 tether tail 2>/dev/null > logs/console.log   # bytes only, no event chatter
 ```
 
+### `log` — what did it print?
+
+```sh
+tether log                             # the last 100 lines
+tether log -n 500                      # further back
+```
+
+Unlike `tail`, it prints what is already there and exits: the boot log you
+missed, or the crash from a minute ago.
+
 ### `exec` — run a command, get its output and exit code
 
-For a device sitting at a shell prompt (busybox, dash, bash, U-Boot hush),
-`exec` is the 90% case: no prompt regex to guess, no BEGIN/END scaffolding
-to hand-roll.
+Works at any prompt: a Linux shell, U-Boot, NuttX, ESP-IDF, Zephyr. The console
+is recognised by itself. One that has no exit status to report gives exit code 8
+with complete output.
 
 ```sh
 tether exec "uname -a"                 # output → stdout
@@ -185,9 +195,7 @@ if tether exec "grep -q ok /tmp/state"; then echo "ready"; fi
 Linux shells and U-Boot. If you pass `--newline crlf` toward a U-Boot
 console, it runs every command **twice** — CR executes the line, the
 trailing LF arrives as an empty line, and U-Boot's CLI repeats the last
-command on it. Register the device once (`shell=uboot` — see
-[CLI_REFERENCE.md](CLI_REFERENCE.md)) and this is handled for you; otherwise
-just don't pass `crlf` toward a bootloader.
+command on it. Just don't pass `crlf` toward a bootloader.
 
 ### `config` — view or change the live serial settings
 
@@ -229,13 +237,8 @@ tetherd -D /dev/ttyUSB0 --tcp                             # banner prints the to
 TETHER_AUTH_TOKEN=<token> tether -s tcp://host:5557 status
 ```
 
-**Set up an AI agent** — run `tether agents` for a self-contained cookbook
-(exit codes, JSON shapes, common pitfalls) you can paste straight into an
-`AGENTS.md` / `CLAUDE.md` file:
-
-```sh
-tether agents
-```
+**Set up an AI agent** — tell it to run `tether agents`, which prints a one-page
+guide. [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) has the text to paste.
 
 ## Where to next
 
@@ -245,7 +248,7 @@ tether agents
 | Look up an exact flag or subcommand | [CLI_REFERENCE.md](CLI_REFERENCE.md) |
 | Fix an error I'm seeing | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | Understand the daemon/client architecture | [OVERVIEW.md](OVERVIEW.md) |
-| Set up an AI agent | [AGENT_USAGE.md](AGENT_USAGE.md), or just run `tether agents` |
+| Set up an AI agent | [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) |
 | Integrate programmatically / speak the wire protocol | [PROTOCOL.md](PROTOCOL.md) |
 | Run `exec` against U-Boot or another non-POSIX shell | [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) |
 

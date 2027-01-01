@@ -426,3 +426,17 @@ fn output_is_read_while_a_line_sequence_waits() {
     assert!(c.wait(id).get("result").is_some());
     assert!(t0.elapsed() >= Duration::from_millis(1500));
 }
+
+#[test]
+fn expect_positions_count_stripped_escapes() {
+    let mut dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    dev.emit(b"\x1b[31mred\x1b[0m $ ");
+    let mut c = Client::uds(&d);
+    let sid = c.attach("start");
+    let p = json!({"session_id": sid, "pattern": "$ ", "regex": false, "strip_ansi": true, "timeout_ms": 300});
+    let m = c.ok("expect", p.clone());
+    assert_eq!((&m["match_seq"], &m["end_seq"]), (&json!(13), &json!(15)));
+    // The cursor is past the prompt, so it isn't found a second time.
+    assert_eq!(c.call("expect", p)["error"]["code"], json!(-32001));
+}

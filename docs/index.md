@@ -20,7 +20,7 @@ features:
   - title: One port, many clients
     details: A human's raw-mode shell, an AI agent's JSON-RPC, and a logger's tail all attach to the same /dev/ttyUSB0 at once. No "agent mode" that locks the operator out.
   - title: exec with real exit codes
-    details: Shell-friendly exit codes (124 timeout, 7 unauthorized, 4 device gone, …) so "if tether exec …; then" just works in scripts and CI.
+    details: "tether exec prints a command's output and exits with its status, like ssh. Linux shells, U-Boot, NuttX, ESP-IDF and Zephyr are recognised without configuration."
   - title: Virtual serial ports
     details: "tether pty bridges a client-side PTY to the shared port — hand any flasher its own /dev/pts device, port lives exactly as long as the tool does."
   - title: Remote by default
@@ -28,7 +28,7 @@ features:
   - title: Race-free run
     details: run takes the writer lock, marks the ring-buffer head before writing, and matches from there. No client-side send-then-expect guessing.
   - title: Zero-config start
-    details: tether with no daemon running tells you exactly how to start one, and tether reset recovers a wedged shared port without unplugging anything.
+    details: Run tether and start typing. Commands from other terminals, scripts and agents join your open session by themselves.
 ---
 
 ## Why
@@ -72,25 +72,24 @@ cargo build --workspace --release
 
 :::
 
+## Use
+
 ```sh
-# Terminal 1 — daemon owns the serial port
-tetherd -D /dev/tty.usbserial-XXXX -b 115200 --tcp
-# banner prints reachable IPs and an auto-generated auth token
+# You: open the port and type (Ctrl-A Q quits)
+tether /dev/ttyUSB0
 
-# Terminal 2 — drop into a tio-style interactive shell
-tether
-# Ctrl-A then Q to quit
+# Meanwhile, a script or an AI agent in another terminal
+tether exec "uname -a"        # the output, and the command's exit status
+tether log                    # what the board printed so far
 
-# Or, for an AI agent / shell script:
-tether --json run "version" --newline crlf -u "ASAD SOC => " --literal --timeout-ms 3000
-
-# Or, from a remote host (lima VM, CI runner, your laptop):
-TETHER_AUTH_TOKEN=<token-from-banner> \
-  tether -s tcp://daemon-host:5557 status
+# For AI agents: a one-page guide
+tether agents
 ```
 
-If the daemon isn't running, `tether` tells you exactly how to start one —
-see the [Getting Started](/GETTING_STARTED) guide for the full walkthrough.
+Keep the port available without an open terminal, or share it with another
+machine: `tetherd -D /dev/ttyUSB0 --tcp`. The
+[Getting Started](/GETTING_STARTED) guide has the full walkthrough, and
+[Setting up an AI agent](/AI_AGENT_GUIDE) the text to give your agent.
 
 ## Demo
 

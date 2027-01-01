@@ -89,7 +89,7 @@ echo "uptime: ${UPTIME}s"
 **What's happening:** `exec` runs `<cmd>` on a device already sitting at a
 POSIX-ish shell (busybox/dash/bash/hush) and exits with **the device
 command's own status**, exactly like `ssh` — so `if tether exec "..."` reads
-naturally. `--json` gives you `{output, exit_code, duration_ms}`; pipe to
+naturally. `--json` gives you `{output, exit_code, duration_ms, truncated}`; pipe to
 `jq -r .output` for scripting, never scrape the human-readable form.
 `exec`'s default timeout is 5000ms (`--timeout-ms` to change it); other exit
 codes to expect from tether itself (not the device command) are `124`
@@ -130,66 +130,53 @@ config instead.
 
 ## Boards & consoles
 
-### 5. U-Boot: register the console, then just use `exec`/`run`
+### 5. U-Boot: just use `exec`
 
-**Goal:** stop hand-tuning `--newline`/`-u` on every single command against a
-U-Boot prompt.
-
-```sh
-tetherd -D 'a35=/dev/ttyUSB0,shell=uboot,prompt==> '
-tether -d a35 exec "mdio list"          # CR-only framing, forced
-tether -d a35 run "printenv"            # -u defaults to the registered prompt
-```
-
-Set-and-verify, without `shell=` registered (fall back to `run` with explicit
-`-u`/`--newline`):
+**Goal:** read and change things at the U-Boot prompt.
 
 ```sh
-PROMPT=$(tether -d a35 sync --idle-ms 500 --timeout-ms 3000)
-tether -d a35 --json run "setenv bootdelay 5" -u "$PROMPT" --literal --newline cr | jq -r .output
-tether -d a35 --json run "saveenv"           -u "$PROMPT" --literal --newline cr | jq -r .output
-tether -d a35 --json run "printenv bootdelay" -u "$PROMPT" --literal --newline cr | jq -r .output
+tether -d a35 exec "mdio list"
+tether -d a35 exec "setenv bootdelay 5"
+tether -d a35 exec "saveenv"
+tether -d a35 exec "printenv bootdelay"
 ```
 
 **What's happening (verified against real U-Boot hardware — see
-`docs/EXEC_NONPOSIX_SHELLS.md`):** `shell=uboot` forces CR-only line framing
-for `exec`/`run` on that device and defaults `newline=cr`. **Never send
-`crlf` to U-Boot** — its CLI executes the command on the CR and then repeats
-the *previous* command when the trailing LF arrives as an empty line
-(double execution). `exec` works against hush-enabled U-Boot (the mainline
-default for years) because the wrapper is a single line with no temp
-variable assignment — U-Boot has no bare `x=0` syntax, which is exactly what
-breaks a naïve wrapper. A U-Boot built *without* hush can't run `;`-joined
-commands at all; fall back to `run`/`send`/`expect` there. `prompt=` becomes
-the default `-u` for both `run` and `sync`, so you stop re-deriving the
-regex by trial and error every session.
+`docs/EXEC_NONPOSIX_SHELLS.md`):** the `=> ` prompt is recognised, and commands
+end in CR only. **Never send `crlf` to U-Boot** — its CLI executes the command on
+the CR and then repeats the *previous* command when the trailing LF arrives as an
+empty line (double execution). If your build has a prompt of its own, say so once
+at startup: `tetherd -D 'a35=/dev/ttyUSB0,shell=uboot,prompt=MYBOARD> '`. A U-Boot
+built *without* hush can't report a status; use `shell=none,prompt==> ` there.
 
-### 6. Raw / non-shell consoles: `shell=none`, discover the prompt, `run`
+### 6. Consoles without a shell, and boot menus
 
-**Goal:** drive a bootloader mid-boot, a login prompt, or a vendor MCU
-monitor — anything with no shell to run `echo`/`$?`.
+**Goal:** drive an ESP-IDF or Zephyr console, a vendor monitor, a login prompt,
+or a boot menu.
+
+If it has a prompt, `exec` works. There is no exit status, so it exits 8:
 
 ```sh
-tetherd -D 'a35=/dev/ttyUSB0,shell=none'
-
-# exec refuses immediately instead of timing out:
 tether -d a35 exec "version"
-# → error: device registered shell=none — use run/send/expect
-
-# Find the prompt once, then use it:
-PROMPT=$(tether -d a35 sync --idle-ms 500 --timeout-ms 3000)
-tether -d a35 --json run "version" --newline cr -u "$PROMPT" --literal --timeout-ms 3000
 ```
 
-**What's happening:** `sync` sends a `\r`, waits for the device to go idle,
-and returns the last non-empty line as a prompt candidate — the standard way
-to discover an unfamiliar console without hard-coding a regex. `run` is one
-daemon-side transaction: it holds the writer lock, sends `<data>` plus your
-chosen `--newline`, and waits for `-u <pattern>` with a hard `--timeout-ms`.
-Add `--literal` since prompts routinely contain regex metacharacters (`.`,
-`$`, `>`). `shell=none` exists so `exec` fails fast with the right recipe
-instead of burning a 5-second timeout on a console it can never parse `$?`
-from.
+If the prompt isn't recognised, give it at startup:
+
+```sh
+tetherd -D 'a35=/dev/ttyUSB0,shell=none,prompt=MON: '
+```
+
+Without a prompt, say what to wait for:
+
+```sh
+tether -d a35 run "root" --newline cr -u "assword: "                  # log in
+tether -d a35 run "boot" --newline cr -u "login: " --timeout-ms 60000  # wait for Linux
+tether -d a35 send " "                                                 # stop autoboot
+```
+
+**What's happening:** `run` is one daemon-side transaction: it sends the data plus
+`--newline`, and waits for the `-u` pattern for at most `--timeout-ms`. Add
+`--literal` if the pattern is plain text with characters such as `.`, `$` or `(`.
 
 ### 7. Several boards on one host
 
@@ -265,22 +252,16 @@ SSH/WireGuard instead of exposing `--tcp` directly.
 
 ### 9. Set up an AI agent on a board
 
-**Goal:** hand a coding agent (Claude Code, Codex, Cursor, a CI bot) the
-ability to drive the console without it ever blocking on an interactive
-prompt.
+**Goal:** let a coding agent (Claude Code, Codex, Cursor) use the console while
+you keep your terminal.
 
-```sh
-export TETHER_NONINTERACTIVE=1     # or pass --no-interactive per-command
-tether agents                      # prints the full cookbook, no daemon needed
-```
+Leave your terminal open, and tell the agent:
 
-The essentials the agent needs to internalize: always `-d <id>` (never rely
-on a single-device fallback once a second board might show up), always
-`--json` for anything it parses, `exec` for shells / `run` for raw consoles,
-and an explicit `--timeout-ms` on every call. Full rules, exit codes, and
-worked examples live in [`AGENT_USAGE.md`](AGENT_USAGE.md) — that's the
-canonical reference an agent (or you, setting one up) should read next; this
-recipe is just the two-line bootstrap.
+> The board's serial console is available through the `tether` command. Run
+> `tether agents` first; it prints a one-page guide.
+
+[`AI_AGENT_GUIDE.md`](AI_AGENT_GUIDE.md) has the version for `AGENTS.md` /
+`CLAUDE.md`, and how to check that it works.
 
 ### 10. CI: get a serial port programmatically
 
