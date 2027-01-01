@@ -1151,10 +1151,13 @@ fn nsh_is_recognised_without_configuration() {
 
 #[test]
 fn exec_works_at_a_plain_prompt() {
-    let pair = spawn_pty_pair();
-    spawn_fake_monitor(&pair.b);
     // Recognised, and declared.
-    for spec in [format!("m={}", pair.a), format!("m={},shell=none,prompt=mon> ", pair.a)] {
+    for settings in ["", ",shell=none,prompt=mon> "] {
+        // A new pair each time: a killed daemon leaves its exclusive claim on
+        // the PTY, and opening it again then fails with EBUSY (except for root).
+        let pair = spawn_pty_pair();
+        spawn_fake_monitor(&pair.b);
+        let spec = format!("m={}{settings}", pair.a);
         let d = spawn_daemon(&[spec]);
         let (code, out, err) = tether_exit(&d, &["exec", "help"]);
         assert_eq!((code, out.as_str()), (8, "ran help\r\n"), "stderr:\n{err}");
