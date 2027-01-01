@@ -105,7 +105,7 @@ fn console(d: &Value) -> String {
         (Some(found), _) => format!("{found} (recognised)"),
         (None, shell) => shell.unwrap_or("posix").to_string(),
     };
-    for (key, label) in [("prompt", "prompt"), ("detected_prompt", "at prompt"), ("newline", "newline")] {
+    for (key, label) in [("prompt", "prompt"), ("detected_prompt", "prompt"), ("newline", "newline")] {
         if let Some(x) = d[key].as_str() {
             s.push_str(&format!(", {label} {x:?}"));
         }

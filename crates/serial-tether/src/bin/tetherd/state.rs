@@ -146,6 +146,8 @@ pub struct Device {
     pub lock: Arc<WriterLock>,
     /// Console personality (shell/prompt/newline) from the `-D` spec. Static.
     pub console: ConsolePersonality,
+    /// What the output last showed the console to be.
+    pub last_seen_console: Mutex<crate::console::Detected>,
 }
 
 #[derive(Clone)]

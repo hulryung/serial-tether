@@ -653,6 +653,7 @@ async fn main() -> Result<()> {
             events: events_tx,
             lock: Arc::new(crate::state::WriterLock::default()),
             console,
+            last_seen_console: Default::default(),
         });
 
         // Optional virtual serial port (PTY) so non-tether tools can share

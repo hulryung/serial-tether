@@ -54,7 +54,11 @@ fn detect_console(dev: &crate::state::Device) -> (Option<String>, Option<String>
         return (None, None);
     }
     let recent = dev.buffer.peek_before(u64::MAX, console::LOOK_BACK);
-    let found = console::detect(&strip_ansi_bytes(&recent));
+    let found = {
+        let mut last = dev.last_seen_console.lock();
+        *last = console::detect(&strip_ansi_bytes(&recent)).or_before(&last);
+        last.clone()
+    };
     (
         found.shell.filter(|_| !dev.console.shell_configured).map(String::from),
         found.prompt.filter(|_| dev.console.prompt.is_none()),

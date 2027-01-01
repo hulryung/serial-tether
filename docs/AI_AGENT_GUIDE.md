@@ -66,7 +66,9 @@ board is still booting, waits for a login, or runs at another baud rate. See
 
 ## Working side by side
 
-- You see everything the agent types and everything it gets back.
+- You see everything the agent types and everything it gets back. Around its
+  commands you also see short `TETHER…` lines: that is how `exec` finds the end of
+  the output and the exit status. The agent doesn't get those.
 - You can type at any time. During an `exec` your keys still reach the board and
   can end up in the agent's command, so wait for the prompt, or press Ctrl-C if
   you want to stop it.

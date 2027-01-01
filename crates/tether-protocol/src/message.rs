@@ -129,7 +129,7 @@ pub struct DeviceInfo {
     /// present when `shell` was not configured; `shell` itself stays `"posix"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_shell: Option<String>,
-    /// The prompt the console is sitting at right now, verbatim (not a regex).
+    /// The prompt the console was last seen at, verbatim (not a regex).
     /// Only present when `prompt` was not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_prompt: Option<String>,

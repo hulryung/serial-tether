@@ -80,7 +80,9 @@ tether expect "login: " --from-seq "$seq" --timeout-ms 60000
 tether sync                 # press Enter and print the prompt
 ```
 
-`run` exits 0 when the pattern appears, whether or not the command worked.
+`run` exits 0 when the pattern appears, whether or not the command worked. With
+`expect`, don't wait for text that is in the command itself: the console echoes
+what you type, and that already matches.
 
 ## Rules
 

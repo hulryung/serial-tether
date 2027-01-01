@@ -216,7 +216,8 @@ Without `shell=`, the daemon looks at the last 4 KB the device printed, and send
 nothing to find out. A prompt `nsh> ` means NuttX, one ending in `=> ` means
 U-Boot, and a short last line ending in `>`, `#` or `$` is kept as the prompt. The result is
 `detected_shell` / `detected_prompt` in `list-devices --json`, and the `console:`
-line of `tether status`. If the device has printed nothing at all yet, the client
+line of `tether status`. It is kept while a command is running, until another
+prompt shows up. If the device has printed nothing at all yet, the client
 presses Enter once.
 
 A console that only has a prompt (ESP-IDF's `esp32> `, Zephyr's `uart:~$ `, or

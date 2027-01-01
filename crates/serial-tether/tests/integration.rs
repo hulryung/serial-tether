@@ -995,7 +995,7 @@ fn spawn_fake_nsh(path: &str) {
             *failed = false;
             match cmd.as_str() {
                 "echo" => out.push_str(&format!("{}\r\n", args[1..].join(" "))),
-                "true" => {}
+                "true" | "slow" => {}
                 _ => {
                     *failed = true;
                     out.push_str(&format!("nsh: {cmd}: command not found\r\n"));
@@ -1026,6 +1026,11 @@ fn spawn_fake_nsh(path: &str) {
                 let mut out = String::new();
                 if end_of_line {
                     out.push_str("\r\n");
+                }
+                if line == "slow" {
+                    // Long enough to push the prompt out of sight, then busy.
+                    let _ = f.write_all("\r\nworking".repeat(600).as_bytes());
+                    std::thread::sleep(Duration::from_millis(1200));
                 }
                 out.push_str(&eval(&line, &mut failed));
                 line.clear();
@@ -1147,6 +1152,23 @@ fn nsh_is_recognised_without_configuration() {
     assert_eq!(v["devices"][0]["shell"], "posix", "the configured value must not change");
     assert_eq!(v["devices"][0]["detected_shell"], "nsh");
     assert_eq!(v["devices"][0]["detected_prompt"], "nsh> ");
+}
+
+#[test]
+fn a_long_command_does_not_hide_what_the_console_is() {
+    let pair = spawn_pty_pair();
+    spawn_fake_nsh(&pair.b);
+    let d = spawn_daemon(&[format!("nx={}", pair.a)]);
+    std::thread::scope(|s| {
+        let slow = s.spawn(|| tether_exit(&d, &["exec", "slow"]));
+        std::thread::sleep(Duration::from_millis(600));
+        let v = tether_json(&d, &["list-devices"]);
+        assert_eq!(v["devices"][0]["detected_shell"], "nsh", "{v}");
+        // Queued behind it, and still framed to fit NSH's line limit.
+        let (code, out, err) = tether_exit(&d, &["exec", "echo queued"]);
+        assert_eq!((code, out.as_str()), (0, "queued\r\n"), "stderr:\n{err}");
+        assert_eq!(slow.join().unwrap().0, 0);
+    });
 }
 
 #[test]

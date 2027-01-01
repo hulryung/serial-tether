@@ -300,7 +300,7 @@ device-targeted RPCs.
          "prompt":"=> ",                  // optional default -u regex for run/sync
          "newline":"cr",                  // optional default line terminator
          "detected_shell":"uboot",        // optional: "uboot" | "nsh", recognised from recent output
-         "detected_prompt":"=> "          // optional: the prompt the console is sitting at, as printed
+         "detected_prompt":"=> "          // optional: the prompt the console was last seen at, as printed
        },
        {"id":"board1", "path":"/dev/ttyUSB1", "baud":9600, ...}
      ],
@@ -311,8 +311,8 @@ device-targeted RPCs.
 `shell`/`prompt`/`newline` are the device's console personality (set via the
 `-D shell=|prompt=|newline=` spec). `shell` defaults to `"posix"` and is always
 present; `prompt`/`newline` are omitted when unset. `detected_shell` and
-`detected_prompt` are what the daemon sees in the last few KB of output, omitted
-when there is nothing to see; a configured value takes precedence. These fields also appear on
+`detected_prompt` are what the daemon recognised in the output, kept until
+another prompt shows up, and omitted until then; a configured value takes precedence. These fields also appear on
 `device` in `status` / `hello`. `default_device` is the id selected when a
 client omits `device_id`.
 Multi-device daemons return `AmbiguousDevice` for any device-targeted

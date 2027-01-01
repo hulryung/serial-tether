@@ -9,12 +9,21 @@ pub const LOOK_BACK: usize = 4096;
 /// A longer last line is more likely output than a prompt.
 const MAX_PROMPT_LEN: usize = 80;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Detected {
     /// `"nsh"` or `"uboot"`; `None` when there is no sign of either.
     pub shell: Option<&'static str>,
     /// The prompt the console is sitting at, exactly as printed.
     pub prompt: Option<String>,
+}
+
+impl Detected {
+    /// Fill in from what was seen `before` when the output now shows no prompt,
+    /// as while a command is running. Only another prompt says otherwise.
+    pub fn or_before(self, before: &Detected) -> Detected {
+        let same = self.shell.is_none() || self.shell == before.shell;
+        if self.prompt.is_none() && same { before.clone() } else { self }
+    }
 }
 
 /// `recent` is the latest device output, with ANSI escapes already stripped.
@@ -74,6 +83,17 @@ mod tests {
     #[test]
     fn a_later_prompt_wins() {
         check("=> boot\r\nLinux version 6\r\n# ", None, Some("# "));
+    }
+
+    #[test]
+    fn is_remembered_until_another_prompt_shows_up() {
+        let nsh = detect(b"nsh> ");
+        assert_eq!(detect(b"working\r\nworking").or_before(&nsh), nsh);
+        assert_eq!(detect(b"nsh> ls").or_before(&nsh), nsh);
+        let linux = detect(b"root@board:~# ");
+        assert_eq!(linux.clone().or_before(&nsh), linux);
+        let uboot = detect(b"=> boot\r\n");
+        assert_eq!(uboot.clone().or_before(&nsh), uboot);
     }
 
     #[test]
