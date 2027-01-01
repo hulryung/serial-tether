@@ -103,6 +103,16 @@ impl RingBuffer {
         (out, g.head_seq, lag)
     }
 
+    /// Up to `max` buffered bytes immediately before `seq`, without lag
+    /// reporting: whatever has already been evicted is simply missing.
+    pub fn peek_before(&self, seq: u64, max: usize) -> Vec<u8> {
+        let g = self.inner.lock();
+        let end = seq.clamp(g.tail_seq, g.head_seq);
+        let start = end.saturating_sub(max as u64).max(g.tail_seq);
+        let (start, end) = ((start - g.tail_seq) as usize, (end - g.tail_seq) as usize);
+        g.buf.range(start..end).copied().collect()
+    }
+
     /// Wait until the buffer holds data at or after `cursor` (i.e. until a
     /// `read_from(cursor)` would return something). Returns immediately if it
     /// already does, so a push landing between the caller's last `read_from`
@@ -161,6 +171,16 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), r.wait_past(cursor))
             .await
             .expect("must not sleep on data that is already buffered");
+    }
+
+    #[test]
+    fn peek_before_is_bounded_by_what_is_buffered() {
+        let r = RingBuffer::new(4);
+        r.push(b"abcdef"); // tail 2, head 6
+        assert_eq!(r.peek_before(5, 2), b"de");
+        assert_eq!(r.peek_before(5, 64), b"cde");
+        assert_eq!(r.peek_before(99, 2), b"ef");
+        assert!(r.peek_before(1, 64).is_empty());
     }
 
     #[test]

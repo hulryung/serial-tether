@@ -75,12 +75,13 @@ impl DeviceEventKind {
 /// for `run` / `sync`.
 #[derive(Clone, Debug)]
 pub struct ConsolePersonality {
-    /// `"posix"` | `"uboot"` | `"none"`. Validated at `-D` parse time.
+    /// `"posix"` | `"uboot"` | `"nsh"` | `"none"`. Validated at `-D` parse time.
     pub shell: String,
-    /// Default `-u` prompt regex for `run` / `sync`; `None` if unset.
+    /// Default `-u` prompt regex for `run` / `sync`; `None` if unset. `nsh`
+    /// defaults this to `"nsh> "`.
     pub prompt: Option<String>,
     /// Default line terminator (`"lf"` | `"cr"` | `"crlf"` | `"none"`); `None`
-    /// if unset. `uboot` defaults this to `"cr"` unless overridden.
+    /// if unset. `uboot` and `nsh` default this to `"cr"` unless overridden.
     pub newline: Option<String>,
 }
 

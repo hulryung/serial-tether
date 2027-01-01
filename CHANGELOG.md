@@ -53,8 +53,19 @@ also apply.
   (e.g. hardware flow control held off) now fails with "device is not accepting
   input" after about 6 s at 115200 baud (longer at lower rates) instead of
   blocking the port forever.
+- **Concurrent `run`s no longer leave the echoed command (`[Kecho ...`) in the
+  output.** A queued `run` could start in the middle of the escape sequence the
+  device prints after its prompt (NuttX does this); the rest of the sequence was
+  then taken for text.
+- **`exec` works on NuttX (NSH)** when the device is registered `shell=nsh`. The
+  default wrapper is longer than NSH's line limit, so `exec` always timed out.
+  Without `shell=nsh` the timeout message now says what to set.
 - **`tail --from start` replays the buffer right away** rather than waiting for
   the device to print something new.
+
+### Documentation
+- `--timeout-ms` does not include time queued behind other clients, and `run`
+  exits 0 whenever its pattern matched. Both are now in `--help`.
 
 ### Internal
 - CI runs the test suite on Linux and macOS for every pull request.

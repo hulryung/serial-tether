@@ -72,6 +72,16 @@ warns if you pass `--newline crlf`/`lf`. A U-Boot built *without* the hush
 parser can't run `exec` at all; fall back to
 `tether -d board run "<cmd>" -u "=> " --newline cr`.
 
+### NuttX (NSH) consoles
+
+Register the device `shell=nsh`; otherwise `exec` times out, because NSH's line
+limit (64–80 characters) is shorter than the default wrapper:
+
+```sh
+tetherd -D board=/dev/ttyACM0,shell=nsh     # defaults prompt='nsh> ', newline=cr
+tether -d board exec "uname -a"             # NSH reports status as 0 or 1 only
+```
+
 ### Raw / non-shell console → `run`
 
 Bootloader mid-boot, login prompt, vendor MCU monitor — anything without a
@@ -186,6 +196,10 @@ Don't guess the prompt for `run`. Boards differ. `sync` is cheap.
 - **Set `--timeout-ms` explicitly every time.** Default is 3000ms (`exec`:
   5000ms). For boot, flash, or memory dumps, raise it. Never pass `null`/0
   expecting "wait forever" — use a generous concrete bound like `60000`.
+  The clock starts when the command is sent: waiting for another client's
+  `run`/`exec`/`lock` comes on top (`--preempt fail` returns at once instead).
+- **`run` exiting 0 only means the pattern matched.** A failing or unknown
+  command exits 0 too. Use `exec` for the command's status.
 
 ## Length safety
 
@@ -204,7 +218,7 @@ Don't guess the prompt for `run`. Boards differ. `sync` is cheap.
 | `-32015 ambiguous_device` | Multi-device daemon, no `-d` | Add `-d <id>` (`list-devices` to find it) |
 | Agent hangs on a menu | PTY + ambiguous target | Set `TETHER_NONINTERACTIVE=1` and pass `-d <id>` |
 | `run` times out, no match | Forgot `--newline` | Add `--newline cr` (serial), or `lf`/`crlf` |
-| `exec` times out | Device isn't at a shell | Register `shell=uboot`/`shell=none`, or use `run`/`send`/`expect` |
+| `exec` times out | Device isn't at a shell, or is NuttX | Register `shell=uboot`/`shell=nsh`/`shell=none`, or use `run`/`send`/`expect` |
 | `exec` exit 8 / `exit_code: null` | Non-POSIX console: no numeric `$?` | See docs/EXEC_NONPOSIX_SHELLS.md |
 | U-Boot runs every command twice | Sent `--newline crlf` | Use `cr` (or register `shell=uboot`) — never crlf to U-Boot |
 | Output begins with the command itself | `run --strip-echo` disabled | Re-enable (on by default); `exec` strips it always |

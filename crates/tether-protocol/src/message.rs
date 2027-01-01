@@ -110,7 +110,7 @@ pub struct DeviceInfo {
     /// daemons always populate this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// Console personality: `"posix"` | `"uboot"` | `"none"` (see the `-D
+    /// Console personality: `"posix"` | `"uboot"` | `"nsh"` | `"none"` (see the `-D
     /// shell=` device setting). Drives how `exec` frames commands and what
     /// hints the client prints. Defaults to `"posix"` for daemons that
     /// pre-date the setting.
@@ -144,7 +144,7 @@ pub struct DeviceSummary {
     /// closed the port; auto-reconnect is paused until `connect_device`.
     #[serde(default)]
     pub explicitly_disconnected: bool,
-    /// Console personality: `"posix"` | `"uboot"` | `"none"`. See
+    /// Console personality: `"posix"` | `"uboot"` | `"nsh"` | `"none"`. See
     /// [`DeviceInfo::shell`].
     #[serde(default = "default_shell")]
     pub shell: String,

@@ -204,10 +204,12 @@ Attach a shell personality to a device in the `-D` spec (daemon or standalone):
 
 ```sh
 tetherd -D board=/dev/ttyUSB0,shell=uboot,prompt='=> '
-# shell=posix|uboot|none (default posix); prompt=<regex>; newline=lf|cr|crlf|none
+# shell=posix|uboot|nsh|none (default posix); prompt=<regex>; newline=lf|cr|crlf|none
 ```
 
 - `shell=uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`.
+- `shell=nsh` (NuttX) makes `exec` fit NSH's short line limit and defaults
+  `newline=cr`, `prompt='nsh> '`.
 - `shell=none` makes `exec` refuse at once (raw console → use run/send/expect).
 - `prompt=` becomes the default `-u` for `run`/`sync`, so `tether -d board run
   "printenv"` needs no `-u`. `newline=` sets the default line terminator.
