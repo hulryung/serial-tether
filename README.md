@@ -1,6 +1,6 @@
 # Serial Tether
 
-![Serial Tether — share any serial port, anywhere](assets/banner.png)
+![serial-tether: one serial port, shared by you, your AI agent and your scripts](assets/banner.png)
 
 > Use one serial console together: you in a terminal, an AI agent, and your
 > scripts, all at the same time.
@@ -9,9 +9,11 @@ A serial port normally belongs to one program. Here a small daemon (`tetherd`)
 owns it, and every `tether` command connects to that daemon. Nobody has to close
 their terminal so that someone else can run a command.
 
+![Without tether one program holds the port; with tether you, an AI agent and scripts use it at once](assets/why.png)
+
 **Site**: <https://hulryung.github.io/serial-tether/> · **Demo**: <https://hulryung.github.io/serial-tether/#demo>
 
-![Two interactive `tether` shells sharing one serial console](assets/dual_shell_demo.gif)
+![You type in a tether terminal while an AI agent runs tether exec on the same port; each sees what the other did](assets/split_demo.gif)
 
 ## Install (macOS / Linux)
 
@@ -47,6 +49,8 @@ tether exec "uname -a"        # one command: prints its output, exits with its s
 
 They find your open terminal by themselves; there is nothing to configure.
 
+![A second terminal joins the first, both type, then tether status and tether log](assets/dual_shell_demo.gif)
+
 ## For your AI agent
 
 Leave your terminal open and tell Claude Code, Codex, Cursor, …:
@@ -58,6 +62,8 @@ From then on the agent runs `tether exec "<command>"` and gets the output and th
 exit status, while you see everything it does in your terminal. There is no
 prompt pattern to configure: Linux shells, U-Boot, NuttX and plain prompts such
 as ESP-IDF and Zephyr are recognised from what the console prints.
+
+![The agent's command appears in your terminal; the agent gets only its output and exit status](assets/usage-model.png)
 
 To make it permanent, add those lines to `AGENTS.md` or `CLAUDE.md`. More in
 [Setting up an AI agent](docs/AI_AGENT_GUIDE.md).
@@ -79,6 +85,8 @@ Every command above then works the same way.
 tetherd -D board0=/dev/ttyUSB0 -D board1=/dev/ttyUSB1,baud=921600
 tether -d board1 exec "version"
 ```
+
+![One daemon with a NuttX board and a Linux board](assets/multi_device_demo.gif)
 
 **Another machine:** add `--tcp`. The daemon prints a token for clients to use:
 
@@ -128,6 +136,8 @@ Not supported yet: Windows, TLS, resuming a session after a disconnect.
 cargo test --workspace        # needs `socat`
 bash tools/smoke_test.sh      # quick check with a virtual serial pair
 ```
+
+The demos and pictures are made by the scripts in [`tools/demos`](tools/demos/).
 
 `crates/serial-tether` has the daemon (`src/bin/tetherd/`) and the client
 (`src/bin/tether/`); `crates/tether-protocol` has the message types they share.

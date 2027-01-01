@@ -58,12 +58,12 @@ onMounted(async () => {
     autoPlay: props.autoPlay,
     loop: true,
     speed: 1.0,
-    idleTimeLimit: 1.0,
+    idleTimeLimit: 3.0,
     theme: 'asciinema',
     cols: props.cols,
     rows: props.rows,
     fit: 'width',
-    poster: 'npt:0:00',
+    poster: 'npt:0:12',
   })
 })
 
@@ -80,5 +80,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .asciinema-embed {
   margin-top: 16px;
+}
+
+/* VitePress's global "svg { display: block }" pushes the play button left. */
+.asciinema-embed :deep(.ap-overlay-start .ap-play-button svg) {
+  display: inline;
 }
 </style>
