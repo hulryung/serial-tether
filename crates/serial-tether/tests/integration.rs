@@ -965,6 +965,157 @@ fn spawn_fake_no_status(path: &str) {
     });
 }
 
+/// Spawn a NuttX NSH emulator on the far PTY end, modelled on NuttX 12.12 built
+/// with `CONFIG_LINE_MAX=64` and without `CONFIG_NSH_ARGCAT`:
+///   - echoes input as it reads it and runs the line as soon as 63 characters
+///     are in, newline or not;
+///   - expands `$?` only when it is a whole argument, and only to 0 or 1;
+///   - prints `ESC [K` after the prompt. It goes out in two writes with a pause
+///     in between, so a `run` queued behind another one starts mid-escape.
+fn spawn_fake_nsh(path: &str) {
+    use std::io::{Read, Write};
+    const LINE_MAX: usize = 64;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open far pty end for fake nsh");
+
+    fn eval(line: &str, failed: &mut bool) -> String {
+        let mut out = String::new();
+        for seg in line.split(';') {
+            let args: Vec<String> = seg
+                .split_whitespace()
+                .map(|a| match a {
+                    "$?" => (*failed as u8).to_string(),
+                    _ => a.replace('"', ""),
+                })
+                .collect();
+            let Some(cmd) = args.first() else { continue };
+            *failed = false;
+            match cmd.as_str() {
+                "echo" => out.push_str(&format!("{}\r\n", args[1..].join(" "))),
+                "true" => {}
+                _ => {
+                    *failed = true;
+                    out.push_str(&format!("nsh: {cmd}: command not found\r\n"));
+                }
+            }
+        }
+        out
+    }
+
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut line = String::new();
+        let mut failed = false;
+        loop {
+            let n = match f.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            for &b in &buf[..n] {
+                let end_of_line = b == b'\r';
+                if !end_of_line {
+                    line.push(b as char);
+                    let _ = f.write_all(&[b]);
+                    if line.len() < LINE_MAX - 1 {
+                        continue;
+                    }
+                }
+                let mut out = String::new();
+                if end_of_line {
+                    out.push_str("\r\n");
+                }
+                out.push_str(&eval(&line, &mut failed));
+                line.clear();
+                out.push_str("nsh> \x1b");
+                let _ = f.write_all(out.as_bytes());
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = f.write_all(b"[K");
+            }
+        }
+    });
+}
+
+#[test]
+fn concurrent_runs_do_not_leak_the_echo() {
+    // Each `run` ends at the prompt, and the next one in the queue starts
+    // before the `[K` half of the prompt's escape sequence has arrived.
+    let pair = spawn_pty_pair();
+    spawn_fake_nsh(&pair.b);
+    let d = spawn_daemon(&[format!("nx={},prompt=nsh> ,newline=cr", pair.a)]);
+
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let d = &d;
+            s.spawn(move || {
+                let (code, out, err) =
+                    tether_exit(d, &["-d", "nx", "run", &format!("echo t{i}")]);
+                assert_eq!(code, 0, "run {i} failed:\n{err}");
+                assert_eq!(out, format!("t{i}\r\n"), "run {i} leaked something");
+            });
+        }
+    });
+}
+
+#[test]
+fn exec_works_on_nsh() {
+    let pair = spawn_pty_pair();
+    spawn_fake_nsh(&pair.b);
+    // shell=nsh supplies the prompt and the line terminator.
+    let d = spawn_daemon(&[format!("nx={},shell=nsh", pair.a)]);
+
+    let (code, out, err) = tether_exit(&d, &["-d", "nx", "exec", "echo hi"]);
+    assert_eq!((code, out.as_str()), (0, "hi\r\n"), "stderr:\n{err}");
+
+    // No output at all.
+    let (code, out, err) = tether_exit(&d, &["-d", "nx", "exec", "true"]);
+    assert_eq!((code, out.as_str()), (0, ""), "stderr:\n{err}");
+
+    // A failing command, and a line that only just fits NSH's limit.
+    let (code, out, _) = tether_exit(&d, &["-d", "nx", "exec", "nosuch"]);
+    assert_eq!((code, out.as_str()), (1, "nsh: nosuch: command not found\r\n"));
+    let long = "x".repeat(57);
+    let v = tether_json(&d, &["-d", "nx", "exec", &format!("echo {long}")]);
+    assert_eq!(v["exit_code"], 0, "{v}");
+    assert_eq!(v["output"], format!("{long}\r\n"), "{v}");
+
+    // `run` picks up the same defaults.
+    let (code, out, err) = tether_exit(&d, &["-d", "nx", "run", "echo hi"]);
+    assert_eq!((code, out.as_str()), (0, "hi\r\n"), "stderr:\n{err}");
+}
+
+#[test]
+fn concurrent_execs_on_nsh_keep_outputs_apart() {
+    let pair = spawn_pty_pair();
+    spawn_fake_nsh(&pair.b);
+    let d = spawn_daemon(&[format!("nx={},shell=nsh", pair.a)]);
+
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let d = &d;
+            s.spawn(move || {
+                let (code, out, err) =
+                    tether_exit(d, &["-d", "nx", "exec", &format!("echo t{i}")]);
+                assert_eq!((code, out), (0, format!("t{i}\r\n")), "stderr:\n{err}");
+            });
+        }
+    });
+}
+
+#[test]
+fn exec_on_nsh_registered_as_posix_says_what_to_set() {
+    let pair = spawn_pty_pair();
+    spawn_fake_nsh(&pair.b);
+    let d = spawn_daemon(&[format!("nx={}", pair.a)]);
+
+    let (code, _, err) =
+        tether_exit(&d, &["-d", "nx", "exec", "echo hi", "--timeout-ms", "800"]);
+    assert_eq!(code, 124, "stderr:\n{err}");
+    assert!(err.contains("shell=nsh"), "hint should name shell=nsh, got:\n{err}");
+}
+
 #[test]
 fn exec_captures_output_and_zero_exit() {
     // `tether exec` should run a command on the (emulated) device shell, print

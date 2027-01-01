@@ -94,9 +94,10 @@ struct Args {
     ///   flashing work).
     ///
     ///   `-D board=/dev/ttyUSB0,shell=uboot,prompt='=> ',newline=cr` — console
-    ///   personality. `shell=posix|uboot|none` (default posix): `uboot` makes
+    ///   personality. `shell=posix|uboot|nsh|none` (default posix): `uboot` makes
     ///   `exec`/`run` use CR-only framing (CRLF double-executes U-Boot's CLI)
-    ///   and defaults `newline=cr`; `none` makes `exec` refuse (raw console —
+    ///   and defaults `newline=cr`; `nsh` (NuttX) makes `exec` fit NSH's short
+    ///   line limit and defaults `newline=cr`, `prompt='nsh> '`; `none` makes `exec` refuse (raw console —
     ///   use run/send/expect). `prompt=<regex>` becomes the default `-u` for
     ///   `run`/`sync`. `newline=lf|cr|crlf|none` sets the default line
     ///   terminator. These are reported in `tether list-devices`/`status`.
@@ -212,7 +213,7 @@ struct DeviceSpec {
     /// `pty=<link>` exposes a virtual serial port for this device at `<link>`.
     /// `Some("")` (bare `pty`) means "use the default path" (`/tmp/tether-<id>.pty`).
     pty: Option<String>,
-    /// Console personality: `shell=posix|uboot|none`, `prompt=<regex>`,
+    /// Console personality: `shell=posix|uboot|nsh|none`, `prompt=<regex>`,
     /// `newline=lf|cr|crlf|none`. All optional; see `ConsolePersonality`.
     shell: Option<String>,
     prompt: Option<String>,
@@ -228,7 +229,7 @@ struct DeviceSpec {
 ///
 /// Recognised keys: `baud`, `data-bits` (or `data_bits`), `parity`,
 /// `stop-bits` (or `stop_bits`), `flow` (or `flow-control` / `flow_control`),
-/// `pty`, and the console-personality keys `shell` (`posix`|`uboot`|`none`),
+/// `pty`, and the console-personality keys `shell` (`posix`|`uboot`|`nsh`|`none`),
 /// `prompt` (a `-u` regex for `run`/`sync`), and `newline`
 /// (`lf`|`cr`|`crlf`|`none`).
 ///
@@ -301,9 +302,9 @@ fn parse_device_spec(s: &str) -> anyhow::Result<DeviceSpec> {
             "pty" | "pty-link" => spec.pty = Some(v.to_string()),
             "shell" => {
                 let v = v.trim();
-                if !matches!(v, "posix" | "uboot" | "none") {
+                if !matches!(v, "posix" | "uboot" | "nsh" | "none") {
                     anyhow::bail!(
-                        "invalid shell {v:?} in -D spec (want posix|uboot|none)"
+                        "invalid shell {v:?} in -D spec (want posix|uboot|nsh|none)"
                     );
                 }
                 spec.shell = Some(v.to_string());
@@ -610,17 +611,22 @@ async fn main() -> Result<()> {
         // Console personality. `uboot` forces a CR-only line terminator (its
         // CLI runs a command per CR and repeats the last command on a bare LF,
         // so CRLF double-executes) unless the operator overrode `newline`.
+        // `nsh` gets NuttX's stock prompt and CR on the same terms.
         let shell = spec.shell.clone().unwrap_or_else(|| "posix".into());
         let newline = spec.newline.clone().or_else(|| {
-            if shell == "uboot" {
+            if matches!(shell.as_str(), "uboot" | "nsh") {
                 Some("cr".into())
             } else {
                 None
             }
         });
+        let prompt = spec
+            .prompt
+            .clone()
+            .or_else(|| (shell == "nsh").then(|| "nsh> ".into()));
         let console = crate::state::ConsolePersonality {
             shell,
-            prompt: spec.prompt.clone(),
+            prompt,
             newline,
         };
 

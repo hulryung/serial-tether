@@ -1029,6 +1029,15 @@ async fn expect_loop(
     let started = Instant::now();
     let mut accumulated: Vec<u8> = Vec::new();
     let mut cursor = from_seq;
+    // `from_seq` can fall inside an escape sequence: NSH prints `ESC [K` right
+    // after its prompt, so a `run` queued behind one that ended at the prompt
+    // may start between `ESC` and `[K`. Put the missing head back before
+    // stripping, or the tail (`[K`) would be taken for text.
+    let split_escape: Vec<u8> = if strip_ansi {
+        unfinished_escape(&device.buffer.peek_before(from_seq, MAX_SPLIT_ESCAPE)).to_vec()
+    } else {
+        Vec::new()
+    };
 
     loop {
         let (chunk, new_cursor, _lag) = device.buffer.read_from(cursor);
@@ -1038,7 +1047,7 @@ async fn expect_loop(
         }
 
         let haystack: Vec<u8> = if strip_ansi {
-            strip_ansi_bytes(&accumulated)
+            strip_ansi_bytes(&[split_escape.as_slice(), &accumulated].concat())
         } else {
             accumulated.clone()
         };
@@ -1123,6 +1132,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// How far back to look for an escape sequence cut in two by a start seq.
+const MAX_SPLIT_ESCAPE: usize = 64;
+
+/// The escape sequence `bytes` ends in the middle of, or an empty slice. Uses
+/// the same grammar as `strip_ansi_bytes`.
+fn unfinished_escape(bytes: &[u8]) -> &[u8] {
+    let Some(esc) = bytes.iter().rposition(|&b| b == 0x1b) else {
+        return &[];
+    };
+    let finished = match &bytes[esc + 1..] {
+        [] => false,
+        [b'[', params @ ..] => params.iter().any(|b| (0x40..=0x7e).contains(b)),
+        _ => true,
+    };
+    if finished { &[] } else { &bytes[esc..] }
+}
+
 /// Strip CSI escapes plus single-character ESC sequences.
 fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
@@ -1150,7 +1176,9 @@ fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
 
 /// If `before` starts with an echo of `echo` (the bytes just sent), strip it.
 /// CR/LF tolerant: ignores CR vs LF vs CRLF differences. Assumes a line
-/// terminator always follows the echo.
+/// terminator always follows the echo. Spaces before the echo are tolerated:
+/// they are the rest of the prompt when the `until` pattern of the previous
+/// `run` (e.g. `nsh>`) leaves out the prompt's trailing space.
 fn strip_leading_echo(before: &[u8], echo: &[u8]) -> Vec<u8> {
     // Body of `echo` with any trailing CR/LF removed.
     let echo_body: &[u8] = {
@@ -1169,7 +1197,7 @@ fn strip_leading_echo(before: &[u8], echo: &[u8]) -> Vec<u8> {
         line_end += 1;
     }
     let first_line = &before[..line_end];
-    if first_line == echo_body {
+    if first_line.trim_ascii_start() == echo_body.trim_ascii_start() {
         // Consume the line terminator too — at most a single CRLF.
         let mut consumed = line_end;
         while consumed < before.len() && (before[consumed] == b'\r' || before[consumed] == b'\n') {
@@ -1214,6 +1242,23 @@ mod tests {
     fn ansi_strip_basic() {
         let s = b"\x1b[31mred\x1b[0m text";
         assert_eq!(strip_ansi_bytes(s), b"red text");
+    }
+
+    #[test]
+    fn strips_echo_after_leftover_prompt_space() {
+        assert_eq!(strip_leading_echo(b" version\r\nU-Boot\r\n", b"version\r"), b"U-Boot\r\n");
+    }
+
+    #[test]
+    fn unfinished_escape_finds_only_cut_sequences() {
+        assert_eq!(unfinished_escape(b"nsh> \x1b"), b"\x1b");
+        assert_eq!(unfinished_escape(b"nsh> \x1b["), b"\x1b[");
+        assert_eq!(unfinished_escape(b"\x1b[0m\x1b[1;3"), b"\x1b[1;3");
+        assert_eq!(unfinished_escape(b"nsh> \x1b[K"), b"");
+        assert_eq!(unfinished_escape(b"\x1b[Kab"), b"");
+        assert_eq!(unfinished_escape(b"\x1bM"), b"");
+        assert_eq!(unfinished_escape(b"nsh> "), b"");
+        assert_eq!(unfinished_escape(b""), b"");
     }
 
     // ---------- Writer-lock state transitions ----------

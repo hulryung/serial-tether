@@ -111,6 +111,12 @@ the port; you attach as a client. You don't start or manage the daemon.
     # A U-Boot built WITHOUT the hush parser can't run exec at all — use run:
     tether -d board run "<cmd>" -u "=> " --newline cr
 
+## NuttX (NSH) consoles
+    # Register the device with shell=nsh, or exec times out: NSH's line limit
+    # (64-80 chars) is too short for the default wrapper.
+    #   tetherd -D board=/dev/ttyACM0,shell=nsh     # prompt='nsh> ', newline=cr
+    tether -d board exec "uname -a"         # NSH reports status as 0 or 1 only
+
 ## Raw / non-shell console (no shell at all)
     tether -d <id> run "<cmd>" -u "<prompt-regex>" --newline cr --json
     tether -d <id> send "<bytes>" --newline cr
@@ -151,6 +157,10 @@ DTR/RTS can't traverse a PTY — reset the board first with
   console (`shell=none`) exec refuses immediately — use run/send/expect.
 - NEVER `--newline crlf` toward U-Boot — it double-executes every command.
   Use `cr` (or register the device `shell=uboot`, which enforces it).
+- `run` exits 0 whenever its pattern matched, even if the command failed or
+  doesn't exist. Use `exec` to get the command's status.
+- `--timeout-ms` starts when the command is sent. Waiting for another client's
+  `run`/`exec`/`lock` to finish comes on top (`--preempt fail` = don't wait).
 - exit_code null (JSON) / exit 8: the command ran but the shell reported no
   numeric status — usually a non-POSIX console. See docs/EXEC_NONPOSIX_SHELLS.md.
 - `output` (in --json) is decoded UTF-8 with ANSI/echo stripped — use it, not `before`.
@@ -331,6 +341,10 @@ enum Cmd {
         max_output_bytes: u64,
     },
     /// Atomic send + expect executed on the server (holds the writer lock).
+    ///
+    /// Exits 0 as soon as --until matches, whatever the command did: `run`
+    /// does not know the command's own status, so an unknown or failing
+    /// command still exits 0. Use `exec` when you need the device's status.
     Run {
         /// Data/command to send before waiting for --until.
         data: String,
@@ -342,6 +356,10 @@ enum Cmd {
         #[arg(short = 'u', long)]
         until: Option<String>,
         /// Give up waiting for --until after this many ms.
+        ///
+        /// Counted from when the command is sent. Time spent queued behind
+        /// another client's `run`/`exec`/`lock` is not included, so the call
+        /// can take longer; use `--preempt fail` to not queue at all.
         #[arg(long, default_value_t = 3000)]
         timeout_ms: u32,
         /// Match --until as a literal string instead of a regex.
@@ -378,12 +396,16 @@ enum Cmd {
     /// with `--json` to get `{output, exit_code, duration_ms}`.
     ///
     /// Assumes a POSIX-ish shell on the device (busybox, dash, bash, U-Boot
-    /// hush) sitting at a prompt. Not for raw/non-shell consoles — use
+    /// hush) sitting at a prompt. For NuttX, register the device `shell=nsh`. Not for raw/non-shell consoles — use
     /// `send` + `expect` / `run` there.
     Exec {
         /// The command line to run on the device shell.
         data: String,
-        /// Give up if the end-marker hasn't appeared after this many ms.
+        /// Give up if the command hasn't finished after this many ms.
+        ///
+        /// Counted from when the command is sent. Time spent queued behind
+        /// another client's `run`/`exec`/`lock` is not included, so the call
+        /// can take longer; use `--preempt fail` to not queue at all.
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u32,
         /// Strip ANSI escapes from the captured output.
@@ -1610,7 +1632,12 @@ where
                     .unwrap_or_else(|| "cr".to_string())
             };
             let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", "tether").await?;
-            let (wrapped, until, begin_marker) = wrap_exec_command(&data);
+            let nsh = personality.shell == "nsh";
+            let (wrapped, until, begin_marker) = if nsh {
+                wrap_exec_command_nsh(&data, &newline)
+            } else {
+                wrap_exec_command(&data)
+            };
             let p = RunParams {
                 session_id,
                 data: None,
@@ -1638,7 +1665,15 @@ where
             )
             .await
             {
-                Ok(v) => {
+                Ok(mut v) => {
+                    if nsh {
+                        extract_nsh_output(
+                            &mut v,
+                            &data,
+                            &begin_marker,
+                            personality.prompt.as_deref(),
+                        );
+                    }
                     // Mirror the device command's status, ssh-style: Some(0) ok,
                     // Some(n) → that code, None → unknown (non-POSIX status).
                     return match print_exec_result(&v, &begin_marker, cli.json) {
@@ -1886,7 +1921,7 @@ where
 /// terminator and what `run` uses as its default `-u`.
 #[derive(Debug, Clone)]
 struct Personality {
-    /// "posix" | "uboot" | "none".
+    /// "posix" | "uboot" | "nsh" | "none".
     shell: String,
     /// Default `-u` prompt regex for `run`, if configured.
     prompt: Option<String>,
@@ -3437,6 +3472,75 @@ fn wrap_exec_command(cmd: &str) -> (String, String, String) {
     (wrapped, end_re, begin_print)
 }
 
+/// `exec` framing for NuttX's NSH (`shell=nsh`). Same return shape as
+/// `wrap_exec_command`, but the marker closes the output only.
+///
+/// The one-line wrapper can't work there. NSH reads at most `CONFIG_LINE_MAX`
+/// bytes per line (64 or 80 by default) and runs whatever fits as soon as the
+/// buffer is full, which cuts the wrapper in two. Small builds also leave out
+/// `CONFIG_NSH_ARGCAT`, and then `$?` is expanded only as an argument of its
+/// own. So the command goes out unwrapped, followed by a short
+/// `echo <marker> $?` on its own line, in the same write so that no other
+/// client gets in between. The echo of that typed line can't match: the
+/// pattern wants the marker at the start of a line.
+fn wrap_exec_command_nsh(cmd: &str, newline: &str) -> (String, String, String) {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let marker = format!("TETHER{}", &tag[..8]);
+    let first = apply_newline(cmd.to_string(), newline);
+    let wrapped = format!("{first}echo {marker} $?");
+    let end_re = format!(r"(?m)^{marker} \S+[\r\n]");
+    (wrapped, end_re, marker)
+}
+
+/// Reduce the `before` of an NSH `exec` to the command's own output, and
+/// rewrite `match` to the `marker=status` form `print_exec_result` parses.
+/// On the wire it looks like:
+///
+/// ```text
+/// <cmd>\r\n<output>nsh> ESC[Kecho <marker> $?\r\n
+/// ```
+fn extract_nsh_output(v: &mut Value, cmd: &str, marker: &str, prompt: Option<&str>) {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let before = v.get("before").and_then(|s| s.as_str()).unwrap_or("");
+    let raw = b64.decode(before).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&raw);
+    let mut out: &str = &raw;
+
+    // Tail: the typed status line, then the prompt it was typed at.
+    if let Some(pos) = out.rfind(&format!("echo {marker}")) {
+        out = &out[..pos];
+        out = out.strip_suffix("\x1b[K").unwrap_or(out);
+        let prompt = prompt.unwrap_or("nsh> ");
+        if let Ok(re) = regex::Regex::new(&format!(r"(?:{prompt})\s*\z")) {
+            if let Some(m) = re.find(out) {
+                out = &out[..m.start()];
+            }
+        }
+    }
+    // Head: everything through the echoed command line. When the daemon
+    // truncated the output, the echo is already gone.
+    let truncated = v.get("truncated").and_then(|b| b.as_bool()).unwrap_or(false);
+    if !truncated {
+        let mut end = 0;
+        for line in out.split_inclusive('\n') {
+            end += line.len();
+            if line.trim_end().ends_with(cmd.trim_end()) {
+                out = &out[end..];
+                break;
+            }
+        }
+    }
+
+    let status = v
+        .get("match")
+        .and_then(|s| s.as_str())
+        .and_then(|m| m.split_whitespace().nth(1))
+        .unwrap_or("")
+        .to_string();
+    v["before"] = json!(b64.encode(out));
+    v["match"] = json!(format!("{marker}={status}"));
+}
+
 /// Print an `exec` result and return the device-side exit code, or `None` when
 /// the shell did not report a numeric status (e.g. a non-POSIX console left the
 /// `$?` token literal). In JSON mode emits `{output, exit_code, duration_ms,
@@ -3554,6 +3658,17 @@ fn exec_timeout_hint(
              Try: tether{dflag} run \"{cmd}\" -u \"=> \" --newline cr\n  \
              or set `shell=uboot` on the device (see -D / daemon config). \
              See docs/EXEC_NONPOSIX_SHELLS.md"
+        );
+        return;
+    }
+    // NuttX registered as (or defaulted to) a POSIX shell: NSH cut the wrapper
+    // at its line limit.
+    if personality.shell != "nsh" && (buf.contains("nsh> ") || buf.contains("nsh: ")) {
+        eprintln!(
+            "tether: exec timed out after {timeout_ms}ms — the device looks like a NuttX shell \
+             (NSH), whose line limit is too short for exec's default wrapper.\n  \
+             Set `shell=nsh` on the device (see -D / daemon config), or use: \
+             tether{dflag} run \"{cmd}\" -u \"nsh> \" --newline cr"
         );
         return;
     }

@@ -189,6 +189,8 @@ On match (or timeout), the session's cursor advances to `end_seq`.
 ### 6.6 `run`
 
 Atomic `send` + `expect`. Holds the writer lock for the duration.
+`timeout_ms` and `duration_ms` both start once the lock is held; time spent
+queued for it is not included.
 
 ```jsonc
 {"method":"run","params":{
@@ -286,7 +288,7 @@ device-targeted RPCs.
          "baud":115200, "data_bits":8, "parity":"none",
          "stop_bits":1, "flow_control":"none",
          "connected":true, "explicitly_disconnected":false,
-         "shell":"uboot",                 // "posix" | "uboot" | "none" (default "posix")
+         "shell":"uboot",                 // "posix" | "uboot" | "nsh" | "none" (default "posix")
          "prompt":"=> ",                  // optional default -u regex for run/sync
          "newline":"cr"                   // optional default line terminator
        },

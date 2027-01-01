@@ -167,3 +167,44 @@ models a POSIX shell. Add a fake-U-Boot personality:
   `tether -d <id> run "<cmd>" -u "=> $" --newline cr`.
 - Never `--newline crlf` toward U-Boot (double execution).
 - Update `tether agents` cookbook + AGENT_USAGE.md accordingly once implemented.
+
+## 5. NuttX (NSH)
+
+Checked against NuttX 12.12 (`sim:nsh`, `CONFIG_LINE_MAX=64`,
+`CONFIG_NSH_ARGCAT` off, as in small builds). The one-line wrapper fails for two
+independent reasons:
+
+1. **Line limit.** The wrapper adds about 75 characters. NSH runs whatever it
+   has as soon as `CONFIG_LINE_MAX - 1` characters are in, so the line is cut in
+   two and the end marker never prints:
+
+   ```
+   nsh> echo "TETHEREXECBE""G84afe0650db7"; uname; echo "TETHEREXECEN""TETHEREXECBEG84afe0650db7
+   NuttX
+   nsh: ": no matching "
+   nsh> D84afe0650db7=$?"
+   nsh: ": no matching "
+   ```
+2. **`$?` inside a string.** Without `CONFIG_NSH_ARGCAT`, `"x=$?"` prints
+   literally; only a standalone `$?` argument is expanded. Raising the line
+   limit alone would therefore still give an unknown status.
+
+With `shell=nsh`, `exec` sends the command unwrapped and the status request as a
+second, short line in the same write:
+
+```
+<cmd>
+echo TETHER<8 hex> $?
+```
+
+The end pattern requires the marker at the start of a line, which the echo of
+the typed line never is. The client then removes the echoed command, the prompt
+and the typed status line.
+
+Limits:
+
+- `<cmd>` itself must still fit: at most `CONFIG_LINE_MAX - 2` characters.
+- NSH only reports 0 or 1, not the program's own exit code.
+- The status line is already queued while `<cmd>` runs, so a command that reads
+  the console would consume it. Use `send`/`expect` for those.
+- A custom `CONFIG_NSH_PROMPT_STRING` needs a matching `prompt=`.

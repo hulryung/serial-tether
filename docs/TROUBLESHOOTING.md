@@ -212,7 +212,9 @@ tether -d <id> config --baud 115200   # change it live, no daemon restart
    bootloader menu, or a raw/vendor monitor).
 2. It's U-Boot **without** the hush parser — such a build can't run `;`,
    quotes, or `$?` expansion, so `exec`'s wrapper never completes.
-3. The device was registered `shell=none`.
+3. It's NuttX (NSH) not registered `shell=nsh`: the default wrapper is longer
+   than NSH's line limit (`CONFIG_LINE_MAX`, 64 or 80 by default).
+4. The device was registered `shell=none`.
 
 **What you'll actually see** — `tether` inspects the buffered pre-timeout
 output and picks the most specific message it can:
@@ -225,6 +227,8 @@ output and picks the most specific message it can:
   exec timed out after <N>ms on a shell=uboot device — no end marker seen. A
   U-Boot built without the hush parser can't run exec; fall back to ... run
   ...`.
+- Buffer contains an NSH prompt or error: `... the device looks like a NuttX
+  shell (NSH) ... Set shell=nsh on the device`.
 - Otherwise: generic `tether: exec timed out after <N>ms — no end-marker
   seen. Is the device at a shell prompt? ...`.
 - Device registered `shell=none`: `exec` refuses **immediately** (no

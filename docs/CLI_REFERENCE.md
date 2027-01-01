@@ -184,7 +184,7 @@ tether run [OPTIONS] <DATA>
 |---|---|---|
 | `<DATA>` | — | Data/command to send before waiting for `--until`. |
 | `-u, --until <PATTERN>` | device `prompt=`, else required | Pattern that ends the wait (regex unless `--literal`). |
-| `--timeout-ms <MS>` | `3000` | Give up waiting for `--until`. |
+| `--timeout-ms <MS>` | `3000` | Give up waiting for `--until`. Counted from when the command is sent; time queued behind another client's `run`/`exec`/`lock` comes on top (`--preempt fail` = don't queue). |
 | `--literal` | off | Match `--until` as a literal string. |
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes before matching. |
 | `--strip-echo <BOOL>` | `true` | Strip the echoed command line from the response. |
@@ -194,6 +194,10 @@ tether run [OPTIONS] <DATA>
 
 If `-u`/`--until` is omitted and the device has no `prompt=` configured, `run`
 errors with the exact `-u` invocation to use — it never guesses.
+
+`run` exits 0 as soon as the pattern matches. It does not know the command's
+own status, so an unknown or failing command still exits 0 — use `exec` for
+that.
 
 ```sh
 tether -d board0 run "version" -u "# " --literal --timeout-ms 3000
@@ -217,7 +221,7 @@ tether exec [OPTIONS] <DATA>
 | Arg/Flag | Default | Meaning |
 |---|---|---|
 | `<DATA>` | — | Command line to run on the device shell. |
-| `--timeout-ms <MS>` | `5000` | Give up if the end-marker hasn't appeared. |
+| `--timeout-ms <MS>` | `5000` | Give up if the command hasn't finished. Counted from when the command is sent; time queued behind another client's `run`/`exec`/`lock` comes on top (`--preempt fail` = don't queue). |
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes from captured output. |
 | `--max-output-bytes <N>` | `65536` | Cap captured output to the trailing N bytes. |
 | `--preempt <MODE>` | `queue` | Writer-lock contention behavior: `queue` \| `fail` \| `force`. |
@@ -231,7 +235,8 @@ if tether -d board0 exec "test -f /etc/os-release"; then echo present; fi
 
 See [docs/EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) for the
 `exit_code: null` / exit-8 case, and [COOKBOOK.md](COOKBOOK.md) for U-Boot
-setup via `shell=uboot`.
+setup via `shell=uboot`. NuttX (NSH) needs `shell=nsh`; see
+[§5 there](EXEC_NONPOSIX_SHELLS.md#5-nuttx-nsh).
 
 ### Inspection
 
@@ -530,7 +535,7 @@ omitted:
 | `stop-bits` | `1`\|`2` | Stop bits. |
 | `flow` | `none`\|`software`\|`hardware` | Flow control. |
 | `pty` / `pty=<PATH>` | — | Also expose a daemon-side virtual serial port for a non-tether tool. Bare `pty` links at `/tmp/tether-<id>.pty`; `pty=<PATH>` uses your own path. A PTY has no modem lines or real baud — DTR/RTS auto-reset and mid-stream baud changes aren't forwarded through it. |
-| `shell` | `posix`\|`uboot`\|`none` (default `posix`) | Console personality. `uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`; `none` makes `exec` refuse immediately (raw console — use `run`/`send`/`expect`). |
+| `shell` | `posix`\|`uboot`\|`nsh`\|`none` (default `posix`) | Console personality. `uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`; `nsh` (NuttX) makes `exec` fit NSH's short line limit and defaults `newline=cr` and `prompt=nsh> `; `none` makes `exec` refuse immediately (raw console — use `run`/`send`/`expect`). |
 | `prompt` | regex | Default `-u` for `run`/`sync`. Must not contain a comma (the spec is comma-delimited). |
 | `newline` | `lf`\|`cr`\|`crlf`\|`none` | Default line terminator for `run`/`exec`. |
 
