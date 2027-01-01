@@ -8,7 +8,32 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+### Security
+- **Every method except `hello` now requires a successful `hello`.** Only
+  `attach` used to check, so a TCP client without the auth token could still
+  read `status`, change the baud rate, toggle DTR/RTS, or disconnect the device.
+  Such calls now return `-32011 not_initialized`, as PROTOCOL.md §6.1 always
+  said. Clients that skipped `hello` on the Unix socket must now send it.
+
+### Fixed
+- **`run` / `expect` no longer sit until the timeout although the output has
+  arrived.** A wake-up landing between the buffer read and the wait was lost;
+  with ~100 KB of output about 1 `run` in 10 was affected. Lock queueing had the
+  same race.
+- **A client that dies mid-`run` / `expect` releases its lock immediately**
+  instead of when that request would have timed out (or never, without a
+  timeout). In-flight requests are now aborted when the connection closes,
+  including when the client only closes its sending side.
+- **Device output stays visible while the device refuses input**, and
+  `reconnect` / `disconnect` work in that state. A write that makes no progress
+  (e.g. hardware flow control held off) now fails with "device is not accepting
+  input" after about 6 s at 115200 baud (longer at lower rates) instead of
+  blocking the port forever.
+- **`tail --from start` replays the buffer right away** rather than waiting for
+  the device to print something new.
+
+### Internal
+- CI runs the test suite on Linux and macOS for every pull request.
 
 ## [0.11.0] — 2026-07-05
 
