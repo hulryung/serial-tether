@@ -86,8 +86,8 @@ with an application that logs several times a second.
 
 ## By hand, on any board
 
-- **Unplug and replug the USB cable** while `tether` is open. It should say
-  `disconnected`, then `reconnected`, and carry on.
+- **Unplug and replug the USB cable** while `tether` is open. Output should
+  carry on by itself, and `tether status` say that the port is connected.
 - **Power-cycle the board.** The boot log should appear from its first line.
 - **Flow control.** Needs an adapter with CTS wired: with `flow=hardware` and the
   board not reading, `tether send` must give up after a few seconds while output
