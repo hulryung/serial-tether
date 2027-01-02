@@ -51,6 +51,7 @@ If tether itself failed, there is an `error` field instead of an `exit_code`:
 | 5 | `buffer_overflow` | Too much output without a match. Use a more specific command |
 | 6 | `lock_contention` | Someone is flashing. Wait, don't force |
 | 7 | `unauthorized` | `TETHER_AUTH_TOKEN` is missing or wrong |
+| 9 | `line_in_use` | Someone has typed part of a line, and your command would have run it. Nothing was sent. Try again later or ask them; don't force it or clear it yourself |
 
 A device command can exit with these numbers too. With `--json`, the `error`
 field tells the two apart.

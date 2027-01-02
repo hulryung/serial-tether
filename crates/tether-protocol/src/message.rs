@@ -427,6 +427,14 @@ pub struct SendParams {
     pub data_text: Option<String>,
     #[serde(default)]
     pub eat_echo: bool,
+    /// The bytes come from someone at a keyboard. Text without a line ending is
+    /// then a line in progress, which `typing_wait_ms` protects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
+    /// Don't write while someone is in the middle of a line: wait this long for
+    /// it to be finished, then fail with `LineInUse`. Absent: write regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing_wait_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +518,9 @@ pub struct RunParams {
     pub max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<u64>,
+    /// As in `SendParams`. Ignored with `preempt: "force"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typing_wait_ms: Option<u32>,
 }
 
 fn default_preempt() -> String { "queue".into() }
@@ -668,7 +679,7 @@ pub struct SessionNotify {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceNotify {
-    pub kind: String,             // "disconnected" | "reconnected" | "config_changed"
+    pub kind: String,             // "disconnected" | "reconnected" | "config_changed" | "typing_wait"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

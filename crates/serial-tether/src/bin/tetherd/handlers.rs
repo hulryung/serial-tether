@@ -17,13 +17,14 @@ use tether_protocol::{
 use tether_protocol::error::ErrorCode;
 
 use crate::conn::ConnState;
-use crate::console;
+use crate::console::{self, strip_ansi_bytes, strip_ansi_mapped};
 use crate::serial::{
     DataBits as SerialDataBits, FlowControl as SerialFlow, Parity as SerialParity,
     StopBits as SerialStopBits,
 };
 use crate::session::{FlowControl, SessionMode};
-use crate::state::DaemonState;
+use crate::state::{DaemonState, Device, DeviceEvent, DeviceEventKind};
+use crate::typing::WriteError;
 
 /// The wire `DeviceInfo` for a device as it is right now.
 fn device_info(dev: &crate::state::Device) -> DeviceInfo {
@@ -228,11 +229,14 @@ pub async fn send(
     let device = state.device_for_session(&p.session_id)?;
     reject_if_exclusively_locked(&device.lock, &p.session_id)?;
     let n = bytes.len() as u64;
-    let sent_at_seq = device
-        .writer
-        .write(bytes)
-        .await
-        .map_err(writer_error_to_proto)?;
+    let sent_at_seq = match p.typing_wait_ms {
+        Some(ms) => write_when_free(&device, &session, bytes, ms).await?,
+        None => device
+            .typing
+            .write(&device.writer, &device.buffer, bytes, p.typed)
+            .await
+            .map_err(writer_error_to_proto)?,
+    };
     if p.eat_echo {
         session.lock().consumer_cursor = sent_at_seq + n;
     }
@@ -241,6 +245,32 @@ pub async fn send(
         sent_at_seq,
     };
     Ok(serde_json::to_value(result).unwrap())
+}
+
+/// Write a command that must not end up behind a half-typed line; see
+/// `typing.rs`. Waits up to `wait_ms` for the line to be finished.
+async fn write_when_free(
+    device: &Device,
+    session: &parking_lot::Mutex<crate::session::Session>,
+    bytes: Vec<u8>,
+    wait_ms: u32,
+) -> Result<u64, ProtocolError> {
+    let tell_them = || {
+        let who = session.lock().label.clone().unwrap_or_else(|| "another client".into());
+        let _ = device.events.send(DeviceEvent {
+            kind: DeviceEventKind::TypingWait,
+            detail: Some(format!("{who} is waiting for you to finish or clear this line")),
+        });
+    };
+    let wait = Duration::from_millis(wait_ms as u64);
+    device
+        .typing
+        .write_when_free(&device.writer, &device.buffer, bytes, wait, tell_them)
+        .await
+        .map_err(|e| match e {
+            WriteError::LineInUse => err(ErrorCode::LineInUse),
+            WriteError::Io(e) => writer_error_to_proto(e),
+        })
 }
 
 pub async fn expect(
@@ -290,12 +320,17 @@ pub async fn run(
         session_id: p.session_id.clone(),
     };
 
+    // Waiting for someone to finish typing is queueing too.
+    let wait = p.typing_wait_ms.filter(|_| p.preempt != "force");
+    let sent_at_seq = match wait {
+        Some(ms) => write_when_free(&device, &session, bytes.clone(), ms).await?,
+        None => device
+            .typing
+            .write(&device.writer, &device.buffer, bytes.clone(), false)
+            .await
+            .map_err(writer_error_to_proto)?,
+    };
     let started = Instant::now();
-    let sent_at_seq = device
-        .writer
-        .write(bytes.clone())
-        .await
-        .map_err(writer_error_to_proto)?;
 
     let strip_echo_bytes: Option<&[u8]> = if p.strip_echo {
         Some(bytes.as_slice())
@@ -1230,38 +1265,6 @@ fn unfinished_escape(bytes: &[u8]) -> &[u8] {
         _ => true,
     };
     if finished { &[] } else { &bytes[esc..] }
-}
-
-/// Strip CSI escapes plus single-character ESC sequences.
-fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
-    strip_ansi_mapped(input).0
-}
-
-/// `strip_ansi_bytes`, plus the index in `input` of every byte kept.
-fn strip_ansi_mapped(input: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    let mut out = Vec::with_capacity(input.len());
-    let mut offsets = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == 0x1b {
-            i += 1;
-            if i >= input.len() { break; }
-            if input[i] == b'[' {
-                i += 1;
-                while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
-                    i += 1;
-                }
-                if i < input.len() { i += 1; }
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(input[i]);
-        offsets.push(i);
-        i += 1;
-    }
-    (out, offsets)
 }
 
 /// If `before` starts with an echo of `echo` (the bytes just sent), strip it.

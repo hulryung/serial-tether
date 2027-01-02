@@ -31,6 +31,7 @@ use tokio::io::{unix::AsyncFd, Interest};
 use crate::buffer::RingBuffer;
 use crate::serial::SerialWriter;
 use crate::state::WriterLock;
+use crate::typing::Typing;
 
 /// Async wrapper around the PTY master fd (mirrors the daemon's `FdPort`).
 struct PtyMaster {
@@ -148,6 +149,7 @@ pub fn spawn_pty_bridge(
     buffer: RingBuffer,
     writer: SerialWriter,
     lock: Arc<WriterLock>,
+    typing: Arc<Typing>,
 ) -> Result<()> {
     let (master_fd, slave_name, slave_keep) = create_pty()?;
 
@@ -171,6 +173,7 @@ pub fn spawn_pty_bridge(
     {
         let master = master.clone();
         let writer = writer.clone();
+        let buffer = buffer.clone();
         let lock = lock.clone();
         let id = id.clone();
         tokio::spawn(async move {
@@ -206,7 +209,7 @@ pub fn spawn_pty_bridge(
                             }
                             continue;
                         }
-                        if let Err(e) = writer.write(buf[..n].to_vec()).await {
+                        if let Err(e) = typing.write(&writer, &buffer, buf[..n].to_vec(), true).await {
                             tracing::debug!(device = %id, error = %e, "pty→device write failed");
                         }
                     }

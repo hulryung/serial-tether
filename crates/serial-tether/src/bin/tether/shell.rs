@@ -85,6 +85,8 @@ where
     let target = session_id.clone();
     let mut reader = tokio::spawn(async move {
         let mut last_note: Option<std::time::Instant> = None;
+        // What the current line of output looks like, to show it again below a note.
+        let mut current_line: Vec<u8> = Vec::new();
         while let Some(item) = source.next().await {
             let Ok(msg) = item else { break };
             let msg = match msg {
@@ -113,7 +115,12 @@ where
                 if let Some(p) = params {
                     let kind = p.get("kind").and_then(|s| s.as_str()).unwrap_or("?");
                     let detail = p.get("detail").and_then(|s| s.as_str()).unwrap_or("");
-                    if detail.is_empty() {
+                    if kind == "typing_wait" {
+                        eprint!("\r\n[{detail}]\r\n");
+                        let mut stdout = std::io::stdout().lock();
+                        let _ = stdout.write_all(&current_line);
+                        let _ = stdout.flush();
+                    } else if detail.is_empty() {
                         eprint!("\r\n[device {kind}]\r\n");
                     } else {
                         eprint!("\r\n[device {kind}: {detail}]\r\n");
@@ -133,6 +140,13 @@ where
                 }
                 if let Some(b64) = p.get("data").and_then(|s| s.as_str()) {
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        match bytes.iter().rposition(|b| *b == b'\n') {
+                            Some(i) => current_line = bytes[i + 1..].to_vec(),
+                            None => current_line.extend_from_slice(&bytes),
+                        }
+                        if current_line.len() > 4096 {
+                            current_line.clear();
+                        }
                         let mut stdout = std::io::stdout().lock();
                         let _ = stdout.write_all(&bytes);
                         let _ = stdout.flush();
@@ -182,6 +196,8 @@ where
             data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
             data_text: None,
             eat_echo: false,
+            typed: true,
+            typing_wait_ms: None,
         };
         let id = *next_id;
         *next_id += 1;

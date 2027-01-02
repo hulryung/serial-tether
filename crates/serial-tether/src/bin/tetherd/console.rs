@@ -56,6 +56,38 @@ pub fn detect(recent: &[u8]) -> Detected {
     Detected { shell, prompt }
 }
 
+/// Strip CSI escapes plus single-character ESC sequences.
+pub fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
+    strip_ansi_mapped(input).0
+}
+
+/// `strip_ansi_bytes`, plus the index in `input` of every byte kept.
+pub fn strip_ansi_mapped(input: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut out = Vec::with_capacity(input.len());
+    let mut offsets = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == 0x1b {
+            i += 1;
+            if i >= input.len() { break; }
+            if input[i] == b'[' {
+                i += 1;
+                while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
+                    i += 1;
+                }
+                if i < input.len() { i += 1; }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(input[i]);
+        offsets.push(i);
+        i += 1;
+    }
+    (out, offsets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -138,8 +138,9 @@ tether exec "version"
 The agent's commands join the daemon behind your terminal, and you see everything
 they do. Run `tetherd -D /dev/ttyUSB0` yourself instead if the port should stay
 available after you quit. While an `exec` or `run` is in progress other `exec`s
-and `run`s wait their turn. What you type is not held back, so wait for the
-prompt before you type.
+and `run`s wait their turn. If you have typed part of a line, they also wait for you
+to finish it. What you type is not held back, so wait for the prompt before you
+type.
 
 ### c) Remote daemon
 
