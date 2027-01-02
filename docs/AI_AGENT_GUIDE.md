@@ -71,6 +71,9 @@ board is still booting, waits for a login, or runs at another baud rate. See
 - You see everything the agent types and everything it gets back. Around its
   commands you also see short `TETHER…` lines: that is how `exec` finds the end of
   the output and the exit status. The agent doesn't get those.
+- If you have typed part of a line, the agent's command waits for you to finish or
+  clear it, and your terminal says so. After 10 s the agent is told to try later.
+  Nothing of yours is run.
 - You can type at any time. During an `exec` your keys still reach the board and
   can end up in the agent's command, so wait for the prompt, or press Ctrl-C if
   you want to stop it.

@@ -540,6 +540,8 @@ where
                                 data: Some(base64::engine::general_purpose::STANDARD.encode(&master_buf[..n])),
                                 data_text: None,
                                 eat_echo: false,
+                                typed: true,
+                                typing_wait_ms: None,
                             };
                             let req = Request::new(RpcId::Number(id), "send", serde_json::to_value(p).unwrap());
                             if sink.send(Message::Request(req)).await.is_err() {

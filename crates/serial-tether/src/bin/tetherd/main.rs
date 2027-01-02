@@ -6,6 +6,7 @@ mod pty;
 mod serial;
 mod session;
 mod state;
+mod typing;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -652,6 +653,7 @@ async fn main() -> Result<()> {
             reconnected,
             events: events_tx,
             lock: Arc::new(crate::state::WriterLock::default()),
+            typing: Default::default(),
             console,
             last_seen_console: Default::default(),
         });
@@ -670,6 +672,7 @@ async fn main() -> Result<()> {
                 device.buffer.clone(),
                 device.writer.clone(),
                 device.lock.clone(),
+                device.typing.clone(),
             ) {
                 Ok(()) => println!("virtual port: {} -> {}", spec.id, link),
                 Err(e) => tracing::warn!(

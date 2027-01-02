@@ -34,6 +34,8 @@ pub enum CliError {
     DeviceDisconnected(String),
     BufferOverflow(Partial),
     LockContention(String),
+    /// Someone has typed part of a line; nothing was sent.
+    LineInUse,
     Unauthorized(String),
     /// The command line asks for something that can't work as given.
     Usage(String),
@@ -57,6 +59,13 @@ impl CliError {
                 "buffer overflow: no match within the search window (1 MiB of output)".into(),
             ),
             Self::LockContention(m) => (6, "lock_contention", m.clone()),
+            Self::LineInUse => (
+                9,
+                "line_in_use",
+                "not sent: someone has typed part of a line on this console, and the command would \
+                 have run it. Try again when they have pressed Enter or cleared it"
+                    .into(),
+            ),
             Self::Unauthorized(m) => (7, "unauthorized", format!("unauthorized: {m}")),
             Self::Timeout { message, .. } => (124, "timeout", message.clone()),
         })
@@ -153,6 +162,16 @@ impl Personality {
     }
 }
 
+/// How long `exec` and `run` wait for someone to finish the line they are typing.
+const TYPING_WAIT_MS: u32 = 10_000;
+
+/// `typing_wait_ms` for a command. Only what ends a line can run somebody's
+/// half-typed text; single keys (a boot menu, Ctrl-C) go out at once.
+pub fn typing_wait(data: &[u8], preempt: &str) -> Option<u32> {
+    let ends_line = data.iter().any(|b| matches!(b, b'\r' | b'\n'));
+    ends_line.then_some(if preempt == "fail" { 0 } else { TYPING_WAIT_MS })
+}
+
 /// Look up a device's console personality via `status`. Best effort: anything
 /// unexpected gives plain POSIX, and the command itself reports the problem.
 ///
@@ -173,7 +192,7 @@ where
     if !silent || p.prompt.is_some() || p.shell != "posix" {
         return p;
     }
-    let enter = json!({"session_id": session_id, "data_text": "\r"});
+    let enter = json!({"session_id": session_id, "data_text": "\r", "typing_wait_ms": 0});
     if call(framed, next_id, "send", enter).await.is_err() {
         return p;
     }
@@ -364,6 +383,8 @@ pub fn map_rpc_error(code: i32, msg: String, data: Option<Value>) -> CliError {
         } else {
             msg
         })
+    } else if code == E::LineInUse.as_i32() {
+        CliError::LineInUse
     } else if code == E::AmbiguousDevice.as_i32() {
         CliError::Protocol(format!("rpc {code}: {msg} (-d <ID>)"))
     } else if code == E::Unauthorized.as_i32() {

@@ -26,6 +26,8 @@ pub enum ErrorCode {
     ModeConflict = -32013,
     Unauthorized = -32014,
     AmbiguousDevice = -32015,
+    /// Someone is in the middle of typing a line; nothing was sent.
+    LineInUse = -32016,
 
     Cancelled = -32800,
 }
@@ -57,6 +59,7 @@ impl ErrorCode {
             Self::ModeConflict => "mode conflict",
             Self::Unauthorized => "unauthorized",
             Self::AmbiguousDevice => "ambiguous device — daemon serves >1, specify device_id",
+            Self::LineInUse => "someone is in the middle of typing a line",
             Self::Cancelled => "cancelled",
         }
     }

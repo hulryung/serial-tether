@@ -8,6 +8,7 @@ use tokio::sync::{broadcast, Notify};
 use crate::buffer::RingBuffer;
 use crate::serial::{SerialConfig, SerialControl, SerialWriter};
 use crate::session::SessionManager;
+use crate::typing::Typing;
 
 /// Liveness state of an underlying serial device. The serial task is the
 /// sole writer; other code reads it (for the `status` RPC, the banner, etc.).
@@ -56,6 +57,9 @@ pub enum DeviceEventKind {
     /// Live serial settings changed (set_device). The device wasn't dropped;
     /// `detail` carries a short summary of the new configuration for the UI.
     ConfigChanged,
+    /// A command is held back because someone is typing. Nothing happened to
+    /// the device; `detail` is the message for that person.
+    TypingWait,
 }
 
 impl DeviceEventKind {
@@ -64,6 +68,7 @@ impl DeviceEventKind {
             Self::Disconnected => "disconnected",
             Self::Reconnected => "reconnected",
             Self::ConfigChanged => "config_changed",
+            Self::TypingWait => "typing_wait",
         }
     }
 }
@@ -144,6 +149,8 @@ pub struct Device {
     pub reconnected: Arc<Notify>,
     pub events: broadcast::Sender<DeviceEvent>,
     pub lock: Arc<WriterLock>,
+    /// What people have typed but not submitted. All writes go through it.
+    pub typing: Arc<Typing>,
     /// Console personality (shell/prompt/newline) from the `-D` spec. Static.
     pub console: ConsolePersonality,
     /// What the output last showed the console to be.

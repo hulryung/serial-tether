@@ -8,7 +8,19 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+### Fixed
+- **A command from a script or an agent no longer runs what you were typing.**
+  With `rm -rf /data/` typed but not entered, a `tether exec` from elsewhere was
+  appended to it and its line ending ran the whole line. `exec` and `run` now wait
+  up to 10 s for you to finish or clear the line, your terminal says who is
+  waiting, and then they fail with the new exit code 9 (`line_in_use`) without
+  sending anything. `send` with a line ending and `sync` fail at once.
+  `--preempt force` and the new `send --force` go ahead regardless. Needs the new
+  version on both sides: restart `tetherd` and reopen your `tether` terminal.
+
+### Added
+- Protocol: `typed` on `send`, `typing_wait_ms` on `send` and `run`, error
+  `-32016`, and the `device` notification kind `typing_wait`.
 
 ## [0.13.0] — 2027-01-01
 

@@ -141,18 +141,30 @@ where
             let lines = lines.or(if from_seq.is_none() { Some(100) } else { None });
             print_log(&v, lines, missed, cli.json);
         }
-        Cmd::Send { data, base64: is_b64, newline } => {
+        Cmd::Send { mut data, base64: is_b64, newline, force } => {
             let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "rw", &label).await?;
             let mut p = SendParams {
                 session_id: session_id.clone(),
                 data: None,
                 data_text: None,
                 eat_echo: false,
+                typed: false,
+                typing_wait_ms: None,
             };
+            let bytes = if is_b64 {
+                // Bad base64 is for the daemon to report.
+                base64::engine::general_purpose::STANDARD.decode(&data).unwrap_or_default()
+            } else {
+                data = apply_newline(data, &newline);
+                data.clone().into_bytes()
+            };
+            if !force {
+                p.typing_wait_ms = typing_wait(&bytes, "fail");
+            }
             if is_b64 {
                 p.data = Some(data);
             } else {
-                p.data_text = Some(apply_newline(data, &newline));
+                p.data_text = Some(data);
             }
             let v = call_or_retry(
                 &mut framed,
@@ -248,10 +260,12 @@ where
                 None => "none".into(),
             };
             let unsent = newline == "none" && !terminated;
+            let data = apply_newline(data, &newline);
             let p = RunParams {
                 session_id,
+                typing_wait_ms: typing_wait(data.as_bytes(), &preempt),
                 data: None,
-                data_text: Some(apply_newline(data, &newline)),
+                data_text: Some(data),
                 until: UntilSpec {
                     pattern: until.clone(),
                     regex: !literal,
@@ -327,10 +341,12 @@ where
                      tether{dflag} run \"{data}\" -u \"<prompt-regex>\" --newline cr"
                 )));
             };
+            let send = apply_newline(framing.send.clone(), &newline);
             let p = RunParams {
                 session_id,
+                typing_wait_ms: typing_wait(send.as_bytes(), &preempt),
                 data: None,
-                data_text: Some(apply_newline(framing.send.clone(), &newline)),
+                data_text: Some(send),
                 until: UntilSpec {
                     pattern: framing.until.clone(),
                     regex: true,
@@ -581,6 +597,8 @@ where
                     data: None,
                     data_text: Some(nudge),
                     eat_echo: false,
+                    typed: false,
+                    typing_wait_ms: Some(0),
                 })
                 .unwrap(),
             )

@@ -12,6 +12,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -439,4 +440,150 @@ fn expect_positions_count_stripped_escapes() {
     assert_eq!((&m["match_seq"], &m["end_seq"]), (&json!(13), &json!(15)));
     // The cursor is past the prompt, so it isn't found a second time.
     assert_eq!(c.call("expect", p)["error"]["code"], json!(-32001));
+}
+
+// ---------- Half-typed lines ----------
+
+/// A console that echoes keys and knows `exec`'s markers. Returns every line it
+/// was made to run.
+fn spawn_console(dev: &mut FakeDevice) -> Arc<Mutex<Vec<String>>> {
+    dev.emit(b"\r\nboard# ");
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let (log, mut tty) = (lines.clone(), dev.master.try_clone().unwrap());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let mut key = [0u8; 1];
+        while tty.read_exact(&mut key).is_ok() {
+            if key[0] == 0x03 {
+                line.clear();
+                let _ = tty.write_all(b"^C\r\nboard# ");
+                continue;
+            }
+            if key[0] != b'\r' {
+                line.push(key[0] as char);
+                let _ = tty.write_all(&key);
+                continue;
+            }
+            let mut out = String::from("\r\n");
+            for part in line.split("; ").filter_map(|c| c.strip_prefix("echo ")) {
+                out += &part.replace('"', "").replace("$?", "0");
+                out += "\r\n";
+            }
+            log.lock().unwrap().push(std::mem::take(&mut line));
+            let _ = tty.write_all((out + "board# ").as_bytes());
+        }
+    });
+    lines
+}
+
+fn tether(d: &Daemon, args: &[&str]) -> (i32, String) {
+    let out = Command::new(TETHER).args(["-s", &d.socket]).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Type `keys` and wait for the console to echo them.
+fn type_keys(c: &mut Client, sid: &str, keys: &str) {
+    let sent = c.ok("send", json!({"session_id": sid, "data_text": keys, "typed": true}));
+    c.ok(
+        "expect",
+        json!({"session_id": sid, "pattern": keys, "regex": false, "timeout_ms": 3000,
+               "from_seq": sent["sent_at_seq"]}),
+    );
+}
+
+#[test]
+fn commands_do_not_run_what_someone_is_typing() {
+    let mut dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    let ran = spawn_console(&mut dev);
+    let mut person = Client::uds(&d);
+    let sid = person.attach("now");
+    // `run` without `-u` relies on the daemon having seen the prompt.
+    person.ok("expect", json!({"session_id": sid, "pattern": "board# ", "from_seq": 0}));
+    person.ok("status", json!({}));
+    type_keys(&mut person, &sid, "rm -rf /data/");
+
+    for args in [
+        &["--json", "exec", "--preempt", "fail", "echo hi"][..],
+        &["--json", "run", "--preempt", "fail", "echo hi"],
+        &["--json", "send", "--newline", "cr", "echo hi"],
+        &["--json", "sync"],
+    ] {
+        let (code, out) = tether(&d, args);
+        assert_eq!(code, 9, "{args:?}: {out}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error"], json!("line_in_use"));
+    }
+    assert!(ran.lock().unwrap().is_empty(), "{ran:?}");
+
+    // Once it is erased the console is free, without an Enter.
+    person.ok("send", json!({"session_id": sid, "data_text": "\x15", "typed": true}));
+    assert_eq!(tether(&d, &["exec", "--preempt", "fail", "echo hi"]).0, 0);
+
+    // On request, the old behaviour.
+    type_keys(&mut person, &sid, "uptime");
+    assert_eq!(tether(&d, &["send", "--force", "--newline", "cr", "!"]).0, 0);
+    let sent = json!({"session_id": sid, "pattern": "uptime!\r\nboard# ", "regex": false, "from_seq": 0});
+    person.ok("expect", sent);
+    assert_eq!(ran.lock().unwrap().last().unwrap(), "uptime!");
+}
+
+#[test]
+fn exec_waits_for_the_line_and_says_so() {
+    let mut dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    let ran = spawn_console(&mut dev);
+    let mut shell = Command::new(TETHER)
+        .args(["-s", &d.socket, "shell"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = shell.stdin.take().unwrap();
+    let mut notes = BufReader::new(shell.stderr.take().unwrap()).lines();
+    keys.write_all(b"echo mine").unwrap();
+    let mut c = Client::uds(&d);
+    let sid = c.attach("start");
+    c.ok("expect", json!({"session_id": sid, "pattern": "echo mine", "from_seq": 0}));
+
+    let exec = Command::new(TETHER)
+        .args(["-s", &d.socket, "exec", "echo theirs"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let note = notes.by_ref().map(|l| l.unwrap()).find(|l| !l.trim().is_empty()).unwrap();
+    assert!(note.contains("tether exec is waiting"), "{note}");
+    assert!(ran.lock().unwrap().is_empty());
+    keys.write_all(b"\r").unwrap();
+
+    let out = exec.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "theirs");
+    let ran = ran.lock().unwrap();
+    assert_eq!(ran[0], "echo mine");
+    assert!(ran[1].contains("echo theirs") && !ran[1].contains("mine"), "{ran:?}");
+    drop(keys);
+    let _ = shell.wait();
+}
+
+#[test]
+fn giving_up_on_a_half_typed_line_releases_the_lock() {
+    let mut dev = FakeDevice::new();
+    let d = spawn_daemon(&dev, &[]);
+    let ran = spawn_console(&mut dev);
+    let (mut person, mut agent) = (Client::uds(&d), Client::uds(&d));
+    let (sid, aid) = (person.attach("now"), agent.attach("now"));
+    type_keys(&mut person, &sid, "ls");
+    let run = json!({
+        "session_id": aid, "data_text": "id\r", "until": literal("board# "),
+        "timeout_ms": 3000, "typing_wait_ms": 300,
+    });
+    assert_eq!(agent.call("run", run.clone())["error"]["code"], json!(-32016));
+    person.ok("lock", json!({"session_id": sid, "preempt": "fail"}));
+    person.ok("unlock", json!({"session_id": sid}));
+
+    // Ctrl-C, answered with a new prompt, frees the line.
+    person.ok("send", json!({"session_id": sid, "data_text": "\x03", "typed": true}));
+    agent.ok("run", run);
+    assert_eq!(ran.lock().unwrap().len(), 1);
 }

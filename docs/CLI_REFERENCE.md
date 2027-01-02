@@ -167,6 +167,7 @@ tether send [OPTIONS] <DATA>
 | `<DATA>` | — | Bytes to send. |
 | `--base64` | off | Treat `<DATA>` as base64. |
 | `--newline <NL>` | `none` | Append a terminator: `none` \| `lf` \| `cr` \| `crlf`. |
+| `--force` | off | Send even if someone has typed part of a line. Without it, data with a line ending is refused then (exit 9), because it would run what they typed. |
 
 ```sh
 tether -d board0 send "version" --newline crlf
@@ -217,7 +218,7 @@ tether run [OPTIONS] <DATA>
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes before matching. |
 | `--strip-echo <BOOL>` | `true` | Strip the echoed command line from the response. |
 | `--max-output-bytes <N>` | `8192` | Cap captured output to the trailing N bytes. |
-| `--preempt <MODE>` | `queue` | Writer-lock contention behavior: `queue` \| `fail` \| `force`. |
+| `--preempt <MODE>` | `queue` | When another client is running something, or someone has typed part of a line: `queue` waits (for a typed line 10 s at most, then exits 9), `fail` gives up at once, `force` goes ahead, which also runs what was typed. |
 | `--newline <NL>` | device `newline=`, else `cr` without `-u` and `none` with it | Terminator to append: `none` \| `lf` \| `cr` \| `crlf`. **Never `crlf` toward U-Boot** — double-executes. |
 
 Without `-u`, `run` sends the command and waits for the prompt to come back. If
@@ -260,7 +261,7 @@ tether exec [OPTIONS] <DATA>
 | `--timeout-ms <MS>` | `5000` | Give up if the command hasn't finished. Counted from when the command is sent; time queued behind another client's `run`/`exec`/`lock` comes on top (`--preempt fail` = don't queue). |
 | `--strip-ansi <BOOL>` | `true` | Strip ANSI escapes from captured output. |
 | `--max-output-bytes <N>` | `65536` | Cap captured output to the trailing N bytes. |
-| `--preempt <MODE>` | `queue` | Writer-lock contention behavior: `queue` \| `fail` \| `force`. |
+| `--preempt <MODE>` | `queue` | When another client is running something, or someone has typed part of a line: `queue` waits (for a typed line 10 s at most, then exits 9), `fail` gives up at once, `force` goes ahead, which also runs what was typed. |
 | `--newline <NL>` | device `newline=`, else `cr` | Terminator used to submit the command: `lf` \| `cr` \| `crlf` (no `none` — unlike `send`/`run`). A `shell=uboot` device always forces `cr` regardless of this flag. |
 
 ```sh
@@ -601,6 +602,7 @@ tetherd -D 'board=/dev/ttyUSB0,shell=uboot,prompt==> ',newline=cr'    # console 
 | `6` | lock contention (another session holds the writer lock; a one-line explanation goes to stderr) |
 | `7` | unauthorized (TCP transport: `--auth-token`/`TETHER_AUTH_TOKEN` missing or wrong) |
 | `8` | `exec` ran, but the console reports no numeric status (only a prompt, or a non-POSIX shell; `exit_code: null` in `--json`) — see [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) |
+| `9` | not sent: someone has typed part of a line on the console, and the command would have run it |
 | `124` | timeout (no match within `--timeout-ms`); what arrived until then is still printed |
 
 Two commands additionally **pass through a child/device exit status** instead
@@ -620,7 +622,7 @@ also goes to stderr:
 
 `error` is one of `usage` (1), `protocol` (2), `connection` (3),
 `device_disconnected` (4), `buffer_overflow` (5), `lock_contention` (6),
-`unauthorized` (7), `timeout` (124). `output`, `truncated` and `end_seq` come with
+`unauthorized` (7), `line_in_use` (9), `timeout` (124). `output`, `truncated` and `end_seq` come with
 `timeout` and `buffer_overflow` only. A result without `error` means the exit code
 is the device command's own. Arguments that can't be parsed at all are reported
 as text on stderr.

@@ -208,7 +208,8 @@ queued for it is not included.
   "timeout_ms":3000,
   "preempt":"queue",             // "queue" | "fail" | "force"
   "strip_echo":true,             // remove the echoed command line from `before`
-  "max_output_bytes":8192
+  "max_output_bytes":8192,
+  "typing_wait_ms":10000         // optional, see "Half-typed lines"
 }}
 
 → {"result":{
@@ -226,6 +227,24 @@ Meaning of `preempt`:
 - `queue` (default) — if another session holds the lock, queue and run when it releases.
 - `fail` — return `-32004 lock_contention` immediately.
 - `force` — abort the current lock holder's `run` and seize the lock. Servers may restrict this to clients of `kind:"human"`.
+
+#### Half-typed lines
+
+A console has one input line, so a command sent while a person is typing would be
+appended to their text and run it. Two optional fields prevent that:
+
+- `send` with `"typed":true` says that the bytes come from a keyboard. Text
+  without a line ending is then a line in progress.
+- `send` and `run` with `"typing_wait_ms":N` wait up to N ms for that line to be
+  finished, and otherwise fail with `-32016 line_in_use` without sending anything.
+  `run` ignores it with `"preempt":"force"`. A `send` holds up later requests on
+  its connection while it waits.
+
+The line is free again after Enter, when everything in it was erased, or when the
+console has gone to a new line and shows its prompt (after Ctrl-C, say). Clients
+that leave both fields out behave as before. If a command waits for more than a
+second, a `device` notification of kind `typing_wait` carries a message for the
+person.
 
 ### 6.7 `cancel`
 
@@ -506,7 +525,7 @@ Only emitted for sessions configured with `flow_control:"drop_oldest"`. Tells th
 
 ```jsonc
 {"method":"device","params":{
-  "kind":"disconnected",         // "disconnected" | "reconnected" | "config_changed"
+  "kind":"disconnected",         // "disconnected" | "reconnected" | "config_changed" | "typing_wait"
   "detail":"USB cable removed"
 }}
 ```
@@ -537,6 +556,7 @@ If the device drops, in-flight `expect`/`run` requests fail with `-32005 device_
 | `-32013` | mode conflict (policy refused) |
 | `-32014` | unauthorized (TCP token wrong) |
 | `-32015` | ambiguous device — daemon serves >1, specify `device_id` |
+| `-32016` | line in use (someone has typed part of a line; nothing was sent) |
 | `-32800` | cancelled |
 
 ## 9. Race / ordering guarantees

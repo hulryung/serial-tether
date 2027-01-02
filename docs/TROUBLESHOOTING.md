@@ -296,6 +296,21 @@ deliberately, it aborts whatever the current holder was doing.
 (`--preempt fail` is what makes contention return immediately instead of
 queuing).
 
+### Exit 9: "someone has typed part of a line on this console"
+
+**Cause:** A person has typed something in `tether` (or through a virtual port)
+and not pressed Enter. Your command would have been appended to their text and
+run it, so it was not sent. `exec` and `run` wait 10 s for the line first;
+`send`, `sync` and `--preempt fail` don't wait.
+
+**Fix:** Finish the line, erase it, or press Ctrl-C in that terminal. If nobody
+is there and the text doesn't matter, `exec`/`run --preempt force` or
+`send --force` go ahead, **which runs what was typed**. Keys that don't end a
+line, such as `tether send $'\x03'` (Ctrl-C), are never held back.
+
+After recalling a command with the arrow keys, erasing it is not recognised:
+press Ctrl-C or Enter.
+
 ### Interleaved/garbled output when two people type at once
 
 **Cause:** Expected, not a bug. Plain `send`/interactive `shell` typing does
@@ -473,6 +488,7 @@ be alive — this removes files, it doesn't check liveness for you.
 | `6` | lock contention — one-line explanation on stderr |
 | `7` | unauthorized (TCP auth token missing/wrong) |
 | `8` | `exec` ran, device shell reported no numeric status |
+| `9` | someone has typed part of a line; nothing was sent |
 | `124` | timeout |
 
 `exec` and `pty -- <EXEC>` are exceptions: they pass through the device

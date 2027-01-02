@@ -225,6 +225,10 @@ pub enum Cmd {
         /// Append a line terminator to the data before sending.
         #[arg(long, default_value = "none", value_parser = ["none", "lf", "cr", "crlf"])]
         newline: String,
+        /// Send even if someone has typed part of a line. A line ending in the
+        /// data then runs what they typed.
+        #[arg(long)]
+        force: bool,
     },
     /// Wait until a pattern appears in the device output.
     Expect {
@@ -281,7 +285,10 @@ pub enum Cmd {
         /// Cap the captured output; keep only the last N bytes.
         #[arg(long, default_value_t = 8192)]
         max_output_bytes: u64,
-        /// Behaviour when the writer lock is contended.
+        /// When another client's `run`/`exec`/`lock` is in progress, or someone
+        /// is in the middle of typing a line: `queue` waits (for a typed line
+        /// 10 s at most), `fail` gives up at once, `force` goes ahead, and
+        /// then runs what they had typed.
         #[arg(long, default_value = "queue", value_parser = ["queue", "fail", "force"])]
         preempt: String,
         /// Append a line terminator to the data before sending.
@@ -318,7 +325,10 @@ pub enum Cmd {
         /// Cap the captured output; keep only the last N bytes.
         #[arg(long, default_value_t = 65536)]
         max_output_bytes: u64,
-        /// Behaviour when the writer lock is contended.
+        /// When another client's `run`/`exec`/`lock` is in progress, or someone
+        /// is in the middle of typing a line: `queue` waits (for a typed line
+        /// 10 s at most), `fail` gives up at once, `force` goes ahead, and
+        /// then runs what they had typed.
         #[arg(long, default_value = "queue", value_parser = ["queue", "fail", "force"])]
         preempt: String,
         /// Line terminator used to submit the command. Serial consoles usually
