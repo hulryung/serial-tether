@@ -391,7 +391,7 @@ where
             print_ports(&v, cli.json);
         }
         // Handled in `run()` before any connection; arm kept for exhaustiveness.
-        Cmd::Agents => print!("{AGENTS_GUIDE}"),
+        Cmd::Agents | Cmd::Start { .. } | Cmd::Stop => unreachable!("needs no connection"),
         Cmd::Config {
             baud,
             data_bits,

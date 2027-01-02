@@ -79,23 +79,23 @@ it available all the time, run the long-lived daemon below.
 
 ## The long-lived daemon
 
-Start `tetherd` once, in its own terminal, and leave it running:
+Start it once. It runs in the background, whatever happens to this terminal:
 
 ```sh
-tetherd -D /dev/ttyUSB0 -b 115200
+tether start /dev/ttyUSB0 -b 115200
 ```
 
 ```
-Serial Tether 0.13.0
-  device     /dev/ttyUSB0 @ 115200 baud
-  framing    8N1 flow=none
-  buffer     64 KiB
-
-Listening:
-  unix       /tmp/tetherd.sock
-
-  try:       tether status
+running in the background
+  board0  /dev/ttyUSB0  115200 baud  connected
+config: /home/you/.config/tether/config.toml
+log:    /home/you/.local/state/tether/tetherd.log
 ```
+
+The port and speed are saved, so next time `tether start` is enough, for example
+after a reboot. `tether stop` ends the daemon and releases the port. To choose the
+name, write `tether start lab=/dev/ttyUSB0`; for more settings see
+[the config file](CLI_REFERENCE.md#config-file).
 
 Now attach as many clients as you like, from any number of terminals —
 none of them compete for the port, and none of them have to know about the

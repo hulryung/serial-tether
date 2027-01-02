@@ -14,6 +14,10 @@ For people:
   tail          Follow the output, read-only
   status        What is connected, and who is using it
 
+Keep the boards open in the background:
+  start         Start the daemon; remembers the boards you name
+  stop          Stop it
+
 For scripts and AI agents (add --json for structured results):
   exec          Run a command: prints its output, exits with its status
   log           Print what the device has output so far
@@ -42,6 +46,7 @@ Options:
 const HELP_FOOTER: &str = "\
 Examples:
   tether /dev/ttyUSB0              open a port and start typing (quit: Ctrl-A Q)
+  tether start                     keep the port open in the background from now on
   tether exec \"uname -a\"          from another terminal, at the same time
   tether -d board1 exec \"help\"    pick a device when there are several
 
@@ -474,6 +479,39 @@ pub enum Cmd {
         exec: Vec<String>,
     },
 
+    // ──────── Background daemon ────────
+    /// Keep the boards open in the background, until `tether stop`.
+    ///
+    /// The first time, name the boards. They are saved in the config file, so
+    /// later `tether start` alone is enough:
+    ///
+    ///   tether start                                  the only USB serial port
+    ///   tether start board0=/dev/ttyUSB0 -b 921600
+    ///   tether start board0=/dev/ttyUSB0 board1=/dev/ttyUSB1,baud=9600
+    ///
+    /// A board is found again by its USB identity when its port gets another
+    /// name, and may be unplugged when the daemon starts. Does nothing if the
+    /// daemon is running already. Doesn't start by itself after a reboot.
+    #[command(verbatim_doc_comment)]
+    Start {
+        /// Boards to add or change: [NAME=]PORT[,KEY=VAL...], as for `tetherd -D`.
+        ///
+        /// Without a NAME: board0, board1, ...
+        #[arg(value_name = "BOARD")]
+        boards: Vec<String>,
+        /// Baud rate of the boards named here [default: 115200].
+        #[arg(short = 'b', long = "baud")]
+        board_baud: Option<u32>,
+        /// Config file [default: ~/.config/tether/config.toml].
+        #[arg(long, value_name = "FILE", env = "TETHER_CONFIG")]
+        config: Option<std::path::PathBuf>,
+    },
+    /// Stop the background daemon and release its ports.
+    ///
+    /// Everybody using it is disconnected. Stops the daemon at the default socket,
+    /// or the one given with `--name` / `-s`, also if it was started as `tetherd`.
+    Stop,
+
     // ──────── Lifecycle ────────
     /// Drop and reopen the serial device (kick a wedged bus).
     ///
@@ -565,7 +603,7 @@ pub fn command_name(cmd: &Cmd) -> &'static str {
 /// False for commands that don't target a specific device (so the multi-device
 /// picker shouldn't fire for them).
 pub fn command_needs_device(cmd: &Cmd) -> bool {
-    !matches!(cmd, Cmd::Status | Cmd::ListDevices | Cmd::Ports | Cmd::Agents)
+    !matches!(cmd, Cmd::Status | Cmd::ListDevices | Cmd::Ports | Cmd::Agents | Cmd::Start { .. } | Cmd::Stop)
 }
 
 #[cfg(test)]

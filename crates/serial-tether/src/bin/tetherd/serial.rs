@@ -11,6 +11,7 @@
 //!   socat pairs, and other non-strict-termios devices. `tokio::fs::File` is
 //!   cancel-unsafe on PTYs, so we don't use it.
 
+use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -25,10 +26,69 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tether_protocol::LineStep;
 
 use crate::buffer::RingBuffer;
+use crate::ports::{self, Target, UsbId, UsbPort};
 use crate::state::{DeviceEvent, DeviceEventKind, DeviceState};
+
+/// The boards of this daemon: for each its USB identity, if it has one, and the
+/// port it has open.
+#[derive(Default)]
+pub struct Boards(Mutex<HashMap<String, Board>>);
+type Board = (Option<UsbId>, Option<String>);
+
+/// Finds the port of one board before every open, since a replugged USB adapter
+/// can come back under another name.
+pub struct Locator {
+    id: String,
+    target: Target,
+    boards: Arc<Boards>,
+    /// `ports::usb_ports`, except in tests.
+    list: fn() -> Vec<UsbPort>,
+}
+
+impl Locator {
+    pub fn new(id: &str, target: Target, boards: Arc<Boards>, list: fn() -> Vec<UsbPort>) -> Self {
+        let l = Self { id: id.to_string(), target, boards, list };
+        l.publish(None);
+        l
+    }
+
+    fn publish(&self, open: Option<String>) {
+        self.boards.0.lock().insert(self.id.clone(), (self.target.usb.clone(), open));
+    }
+
+    /// The path to open now.
+    pub fn find(&self) -> Result<String> {
+        if self.target.usb.is_none() {
+            return Ok(self.target.path.clone());
+        }
+        let others: Vec<_> = {
+            let boards = self.boards.0.lock();
+            boards.iter().filter(|(id, _)| **id != self.id).map(|(_, b)| b.clone()).collect()
+        };
+        ports::locate(&self.target, &(self.list)(), &others).map_err(anyhow::Error::msg)
+    }
+
+    fn opened(&mut self, path: &str) {
+        if !self.target.pinned {
+            let usb = ports::usb_id_of(path, &(self.list)());
+            if let (Some(was), Some(now)) = (&self.target.usb, &usb) {
+                if !was.matches(now) {
+                    tracing::warn!(path, %was, %now, "a different USB device is on this port now");
+                }
+            }
+            self.target.usb = usb;
+        }
+        self.publish(Some(path.to_string()));
+    }
+
+    fn closed(&self) {
+        self.publish(None);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SerialConfig {
+    /// Where the board is now, or was last.
     pub path: String,
     pub baud: u32,
     pub data_bits: DataBits,
@@ -339,6 +399,9 @@ impl FdPort {
 
 impl SerialPort {
     pub async fn open(cfg: &SerialConfig) -> Result<Self> {
+        if !std::path::Path::new(&cfg.path).exists() {
+            anyhow::bail!("{} does not exist (not plugged in?)", cfg.path);
+        }
         match tokio_serial::SerialStream::open(
             &tokio_serial::new(&cfg.path, cfg.baud).timeout(Duration::from_millis(0)),
         ) {
@@ -361,7 +424,7 @@ impl SerialPort {
                 Ok(SerialPort::Real(s))
             }
             Err(e) => {
-                tracing::warn!(
+                tracing::debug!(
                     path = %cfg.path, error = %e,
                     "tokio-serial open failed; falling back to AsyncFd"
                 );
@@ -413,6 +476,7 @@ impl SerialWriter {
 ///
 /// Returns (writer, control, join_handle).
 pub fn spawn(
+    mut locator: Locator,
     cfg: Arc<Mutex<SerialConfig>>,
     buffer: RingBuffer,
     state: Arc<Mutex<DeviceState>>,
@@ -427,13 +491,9 @@ pub fn spawn(
 
     let handle = tokio::spawn(async move {
         let initial_backoff = Duration::from_millis(500);
-        let max_backoff = Duration::from_secs(10);
+        // Also how long a replugged board can go unnoticed.
+        let max_backoff = Duration::from_secs(2);
         let mut backoff = initial_backoff;
-        // The Disconnected event below is unconditional now: main.rs
-        // verifies the device opens once before spawning this task, so by
-        // the time we reach the post-session `device_events.send(...)`
-        // call we've always had at least one successful open. A
-        // first-failure suppression flag was dropped in the v0.8.x cleanup.
 
         loop {
             // If the operator has explicitly disconnected this device
@@ -473,13 +533,27 @@ pub fn spawn(
 
             // Snapshot the latest config before each open, so a `set_device`
             // applied while we were waiting to reconnect actually takes effect.
-            let snapshot = cfg.lock().clone();
+            let mut snapshot = cfg.lock().clone();
             // Try to open the device. While in retry, drain pending write
             // jobs immediately with a NotConnected error so clients don't wait.
             let port = loop {
-                match SerialPort::open(&snapshot).await {
+                let opened = match locator.find() {
+                    Ok(path) => {
+                        snapshot.path = path;
+                        SerialPort::open(&snapshot).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match opened {
                     Ok(p) => {
                         tracing::info!(path = %snapshot.path, "serial opened");
+                        locator.opened(&snapshot.path);
+                        let moved = {
+                            let mut c = cfg.lock();
+                            let moved = c.path != snapshot.path;
+                            c.path.clone_from(&snapshot.path);
+                            moved
+                        };
                         let was_connected = {
                             let mut s = state.lock();
                             let prev = s.connected;
@@ -493,7 +567,7 @@ pub fn spawn(
                             // First open or coming back up — clients want to know.
                             let _ = device_events.send(DeviceEvent {
                                 kind: DeviceEventKind::Reconnected,
-                                detail: None,
+                                detail: moved.then(|| format!("now at {}", snapshot.path)),
                             });
                         }
                         reconnected.notify_waiters();
@@ -501,14 +575,16 @@ pub fn spawn(
                         break p;
                     }
                     Err(e) => {
-                        let reason = format!("{e}");
-                        tracing::warn!(
-                            path = %snapshot.path, error = %reason,
-                            backoff_ms = backoff.as_millis() as u64,
-                            "serial open failed; will retry"
-                        );
+                        let reason = format!("{e:#}");
                         {
                             let mut s = state.lock();
+                            // Once per reason: a board can stay away for days.
+                            if s.last_disconnect_reason.as_ref() != Some(&reason) {
+                                tracing::warn!(
+                                    path = %snapshot.path, error = %reason,
+                                    "serial open failed; will keep trying"
+                                );
+                            }
                             s.connected = false;
                             s.last_disconnect_reason = Some(reason.clone());
                             s.consecutive_open_failures += 1;
@@ -558,6 +634,7 @@ pub fn spawn(
                 &force_reconnect,
             )
             .await;
+            locator.closed();
             tracing::warn!(reason = %reason, "serial session ended");
             {
                 let mut s = state.lock();
@@ -1167,5 +1244,86 @@ async fn io_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    /// What is "plugged in" in the test below.
+    static PLUGGED: Mutex<Vec<(String, &str)>> = Mutex::new(Vec::new());
+
+    fn plugged() -> Vec<UsbPort> {
+        let list = PLUGGED.lock();
+        list.iter().map(|(p, u)| UsbPort { path: p.clone(), usb: u.parse().unwrap() }).collect()
+    }
+
+    /// A PTY: the board's end, and the path of the port.
+    fn board() -> (OwnedFd, String) {
+        let (mut m, mut s) = (-1, -1);
+        let mut name = [0 as libc::c_char; 256];
+        // SAFETY: the out-params are valid, and each fd gets one owner.
+        unsafe {
+            assert_eq!(libc::openpty(&mut m, &mut s, null_mut(), null_mut(), null_mut()), 0);
+            assert_eq!(libc::ttyname_r(s, name.as_mut_ptr(), name.len()), 0);
+            libc::close(s);
+            let path = std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap().to_string();
+            (OwnedFd::from_raw_fd(m), path)
+        }
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// ttyUSB0 is pulled out and comes back as ttyUSB1, while another board has
+    /// taken the name ttyUSB0. Only known by path, as with `-D /dev/ttyUSB0`.
+    #[tokio::test]
+    async fn reconnects_to_a_board_whose_port_was_renamed() {
+        let (board_a, old_path) = board();
+        *PLUGGED.lock() = vec![(old_path.clone(), "10c4:ea60:A")];
+        let cfg = Arc::new(Mutex::new(SerialConfig {
+            path: old_path.clone(),
+            baud: 115200,
+            data_bits: DataBits::Eight,
+            parity: Parity::None,
+            stop_bits: StopBits::One,
+            flow_control: FlowControl::None,
+        }));
+        let state = Arc::new(Mutex::new(DeviceState::new_disconnected()));
+        let (events, mut seen) = broadcast::channel(8);
+        let target = Target { path: old_path, usb: None, pinned: false };
+        let locator = Locator::new("a", target, Arc::default(), plugged);
+        let (writer, _control, task) = spawn(
+            locator, cfg.clone(), RingBuffer::new(1024), state.clone(),
+            Arc::default(), Arc::default(), events,
+        );
+        until("first open", || state.lock().connected).await;
+
+        let (_board_b, other_path) = board();
+        let (board_a2, new_path) = board();
+        *PLUGGED.lock() =
+            vec![(other_path, "10c4:ea60:B"), (new_path.clone(), "10c4:ea60:A")];
+        drop(board_a);
+        until("reopen", || state.lock().connected && cfg.lock().path == new_path).await;
+
+        writer.write(b"hi".to_vec()).await.unwrap();
+        let mut buf = [0u8; 2];
+        // SAFETY: the fd is open and the buffer is as long as stated.
+        assert_eq!(unsafe { libc::read(board_a2.as_raw_fd(), buf.as_mut_ptr().cast(), 2) }, 2);
+        assert_eq!(&buf, b"hi");
+
+        let mut last = None;
+        while let Ok(e) = seen.try_recv() {
+            last = Some(e);
+        }
+        assert_eq!(last.unwrap().detail, Some(format!("now at {new_path}")));
+        task.abort();
     }
 }

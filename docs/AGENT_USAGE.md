@@ -21,9 +21,9 @@ tether log -n 500           # further back: boot log, crash dump
 
 - "daemon serves N devices": add `-d <id>`; `tether list-devices` shows the ids.
 - No daemon found: ask the person to run `tether /dev/ttyUSB0` and leave it
-  open, or start `tetherd -D /dev/ttyUSB0` yourself. `tether ports` lists ports.
-  Never open the port with another tool, and never kill a running `tetherd`:
-  someone may be using it.
+  open, or run `tether start` yourself: it keeps the port open in the background.
+  Never open the port with another tool, and never `tether stop` or kill a running
+  daemon unasked: someone may be using it.
 
 ## Results
 

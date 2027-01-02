@@ -9,6 +9,7 @@ use tokio_util::codec::Framed;
 
 use tether_protocol::NdjsonCodec;
 
+use crate::background;
 use crate::cli::{is_scripted, Cli, Cmd, AGENTS_GUIDE};
 use crate::commands::run_with_stream;
 use crate::rpc::{call, CliError};
@@ -230,6 +231,22 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
     };
     cli.socket = Some(resolved);
 
+    let endpoint = cli.socket.as_deref().unwrap();
+    match &cli.cmd {
+        Some(Cmd::Start { .. } | Cmd::Stop) if cli.device.is_some() => {
+            return Err(CliError::Usage(
+                "`start` takes the port as `tether start board0=/dev/...`, without -D; \
+                 `stop` takes none"
+                    .into(),
+            ));
+        }
+        Some(Cmd::Start { boards, board_baud, config }) => {
+            return background::start(endpoint, boards, *board_baud, config.clone(), cli.json).await;
+        }
+        Some(Cmd::Stop) => return background::stop(endpoint, cli.json).await,
+        _ => {}
+    }
+
     // Convenience: bare `tether` (default endpoint, no device pinned) with no
     // daemon running. Instead of erroring, pick a serial port interactively and
     // fall through to standalone mode — an ephemeral daemon that lives only for
@@ -261,7 +278,7 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
                         return Err(CliError::Connection(
                             "tether: no USB serial ports found. Plug one in, or name it explicitly:\n  \
                              tether /dev/<port>            (one-off session)\n  \
-                             tetherd -D /dev/<port> -b ...  (long-lived daemon)"
+                             tether start board0=/dev/<port>   (keep it open in the background)"
                                 .into(),
                         ));
                     }
@@ -433,7 +450,7 @@ async fn find_other_daemon(
 /// The daemon that already manages the port in a `-D` value, if any, and the
 /// device's id there. Starting a second one would have both read from the port
 /// and garble the session that is already open.
-async fn find_daemon_managing_device(spec: &str) -> Option<(String, String)> {
+pub async fn find_daemon_managing_device(spec: &str) -> Option<(String, String)> {
     let target = port_identity(spec_path(spec));
     live_daemons().await.into_iter().find_map(|d| {
         let (id, _) = d.devices.into_iter().find(|(_, path)| port_identity(path) == target)?;
@@ -678,9 +695,9 @@ pub fn make_uds_connect_error(path: &str, e: std::io::Error) -> CliError {
          \n\
          \x20\x20tether /dev/tty.usbserial-XXXX\n\
          \n\
-         For long-lived multi-client use, start a daemon first:\n\
+         To keep the port open in the background, for any number of clients:\n\
          \n\
-         \x20\x20tetherd -D /dev/tty.usbserial-XXXX -b 115200\n\
+         \x20\x20tether start\n\
          \n\
          Or expose it for remote agents:\n\
          \n\

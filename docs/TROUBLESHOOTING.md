@@ -17,7 +17,7 @@ you're pointing at the wrong `-s`/`--name`).
 
 ```sh
 tether /dev/tty.usbserial-XXXX                        # one-off, no daemon needed
-tetherd -D /dev/tty.usbserial-XXXX -b 115200           # long-lived, multi-client
+tether start                                           # in the background, multi-client
 tetherd -D /dev/tty.usbserial-XXXX -b 115200 --tcp     # + remote agents
 ```
 
@@ -132,7 +132,15 @@ tether --json list-devices | jq '.devices[] | {id, connected, explicitly_disconn
 - `explicitly_disconnected: false`, `connected: false` → the daemon's
   auto-reconnect loop is retrying on its own; re-plug the device and it
   should recover. `tether -d <id> reconnect` forces an immediate retry
-  instead of waiting for the daemon's own backoff.
+  instead of waiting for the daemon's next one, at most 2 s later. `tether status`
+  shows why the port isn't open.
+- `not plugged in (USB ...)`, but the board is there → it identifies itself
+  differently now: other firmware on a board with native USB, or another adapter.
+  Run `tether stop`, then `tether start <id>=<port>` to save the new identity. If it
+  changes all the time, delete the `usb` line from
+  [the config file](CLI_REFERENCE.md#config-file) to go by the port's name only.
+- `can't tell which port it is` → identical adapters without a serial number. Use
+  `/dev/serial/by-path/...` (Linux), which names the USB socket.
 - For a script that should ride out a transient disconnect instead of
   failing, add `--auto-reconnect` to the command — it retries the RPC once
   after a successful reconnect.
@@ -430,9 +438,9 @@ carry.
 closing the terminal it was launched from doesn't stop it (especially if you
 backgrounded it with `&` or `nohup`).
 
-**Fix:** `pkill -f tetherd` stops every daemon on the box; to stop just one,
-find its pid (`ps aux | grep tetherd`, or the pid it logs at startup) and
-`kill` it. The embedded daemon from `tether -D`/bare-path *does* die with its
+**Fix:** `tether stop` stops the one at the default socket, `tether --name X stop`
+or `tether -s <socket> stop` another one. `pkill -f tetherd` stops every daemon on
+the box. The embedded daemon from `tether -D`/bare-path *does* die with its
 client automatically — that's the one difference between the two modes.
 
 ### Leftover sockets/links after a crash
@@ -451,6 +459,9 @@ be alive — this removes files, it doesn't check liveness for you.
 
 ### Where do logs go?
 
+- With `tether start`: everything below goes to `~/.local/state/tether/tetherd.log`
+  (`$XDG_STATE_HOME` if set); the previous run's is next to it as
+  `tetherd.log.old`.
 - The human-readable **startup banner** (device summary, listening
   addresses, auth token) always goes to **stderr**.
 - Structured **tracing logs** (`INFO`/`WARN`/…) go to **stdout** by default,

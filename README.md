@@ -71,24 +71,37 @@ To make it permanent, add those lines to `AGENTS.md` or `CLAUDE.md`. More in
 ## Keep it running
 
 The daemon behind `tether /dev/ttyUSB0` ends when you quit that terminal. To keep
-the port, and the log, available all the time, start one yourself:
+the port, and the log, available all the time, run it in the background:
 
 ```sh
-tetherd -D /dev/ttyUSB0 -b 115200
+tether start /dev/ttyUSB0 -b 115200   # the first time: names the port and speed
+tether stop                           # releases the port
+tether start                          # from then on
 ```
 
-Every command above then works the same way.
+Every command above then works the same way. The board is saved in
+`~/.config/tether/config.toml`, which you can edit. It may be unplugged when the
+daemon starts, and is found again when it comes back under another name
+(`ttyUSB0` as `ttyUSB1`).
 
-**Several boards:** repeat `-D` with names, and pick one with `-d`:
+**Several boards:** give them names, and pick one with `-d`:
 
 ```sh
-tetherd -D board0=/dev/ttyUSB0 -D board1=/dev/ttyUSB1,baud=921600
+tether start board0=/dev/ttyUSB0 board1=/dev/ttyUSB1,baud=921600
 tether -d board1 exec "version"
 ```
 
 ![One daemon with a NuttX board and a Linux board](assets/multi_device_demo.gif)
 
-**Another machine:** add `--tcp`. The daemon prints a token for clients to use:
+After a reboot, run `tether start` again. To run the daemon in the foreground
+instead, for example under systemd, use `tetherd`: without arguments it reads the
+same file, and `tetherd -D /dev/ttyUSB0` needs none.
+
+**Adapters without a serial number** (many CH340 ones) look all the same. With two
+of them on Linux, use the name of the USB socket: `ls /dev/serial/by-path/`.
+`/dev/serial/by-id/...` names work too.
+
+**Another machine:** run `tetherd` with `--tcp`. The daemon prints a token for clients to use:
 
 ```sh
 tetherd -D /dev/ttyUSB0 --tcp

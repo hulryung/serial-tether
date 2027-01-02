@@ -23,6 +23,8 @@ tether-protocol = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-serial = { workspace = true }
+serialport = { workspace = true }
+toml_edit = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

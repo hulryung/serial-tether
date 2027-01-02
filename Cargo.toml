@@ -21,6 +21,10 @@ tether-protocol = { path = "crates/tether-protocol", version = "0.13.0" }
 tokio = { version = "1.40", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 tokio-serial = "5.4"
+# Only to turn on USB interface numbers in the port list tokio-serial gives us:
+# they tell the ports of a multi-port adapter apart.
+serialport = { version = "4", default-features = false, features = ["usbportinfo-interface"] }
+toml_edit = "0.25"
 futures = "0.3"
 
 serde = { version = "1", features = ["derive"] }

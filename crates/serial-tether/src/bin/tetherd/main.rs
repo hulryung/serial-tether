@@ -1,7 +1,11 @@
 mod buffer;
+#[path = "../../shared/config.rs"]
+mod config;
 mod conn;
 mod console;
 mod handlers;
+#[path = "../../shared/ports.rs"]
+mod ports;
 mod pty;
 mod serial;
 mod session;
@@ -29,6 +33,9 @@ use crate::state::DaemonState;
 /// agent reading the help text) can follow up without leaving the CLI.
 const HELP_FOOTER: &str = "\
 EXAMPLES:
+    tetherd                                      the boards in the config file
+                                                 (`tether start` writes it and runs
+                                                 this in the background)
     tetherd -D /dev/ttyUSB0                      single device, defaults
     tetherd -D /dev/ttyUSB0 --tcp                expose on tcp://0.0.0.0:5557
     tetherd -D /dev/ttyUSB0 --name board0        UDS at /tmp/tetherd-board0.sock
@@ -42,7 +49,7 @@ EXAMPLES:
     board0=/dev/ttyUSB0                          explicit id (recommended)
     board0=/dev/ttyUSB0,baud=921600,parity=odd   per-device inline overrides
 
-    Accepted inline keys: baud, data-bits, parity, stop-bits, flow.
+    Accepted inline keys: baud, data-bits, parity, stop-bits, flow, usb.
     Anything omitted falls back to the global `--baud` / `--parity` / etc.
 
 LEARN MORE:
@@ -103,14 +110,30 @@ struct Args {
     ///   `run`/`sync`. `newline=lf|cr|crlf|none` sets the default line
     ///   terminator. These are reported in `tether list-devices`/`status`.
     ///   (Comma-delimited, so a `prompt=` regex must not contain a comma.)
+    ///
+    ///   `-D board=/dev/ttyUSB0,usb=10c4:ea60:0001` — use the adapter with this
+    ///   USB vendor, product and serial number, whatever its port is called;
+    ///   the path only decides between identical ones.
+    ///
+    /// Without any `-D`, the boards come from the config file (see `--config`).
     #[arg(
         short = 'D',
         long = "device",
         value_name = "[ID=]PATH[,KEY=VAL...]",
-        required = true,
         help_heading = "Device(s)"
     )]
     devices: Vec<String>,
+
+    /// Read the boards from this file [default: ~/.config/tether/config.toml].
+    ///
+    /// Only used without `-D`. Unlike with `-D`, a board that isn't plugged in
+    /// yet is no error: it is opened when it appears.
+    #[arg(long, value_name = "FILE", env = "TETHER_CONFIG", help_heading = "Device(s)")]
+    config: Option<PathBuf>,
+
+    /// Check the config file and exit.
+    #[arg(long, conflicts_with = "devices", help_heading = "Device(s)")]
+    check_config: bool,
 
     /// Baud rate fallback for devices without an inline `baud=` override.
     #[arg(short = 'b', long, default_value_t = 115200, help_heading = "Serial defaults")]
@@ -202,10 +225,14 @@ fn derive_device_id(path: &str) -> String {
 
 /// Parsed `-D` spec — id, OS path, and any per-device overrides for the
 /// global `--baud` / `--parity` / etc. flags.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DeviceSpec {
     id: String,
     path: String,
+    /// `usb=VID:PID[:SERIAL]`: which adapter, whatever its port is called.
+    usb: Option<ports::UsbId>,
+    /// From the config file: may be unplugged when the daemon starts.
+    may_be_absent: bool,
     baud: Option<u32>,
     data_bits: Option<u8>,
     parity: Option<String>,
@@ -254,30 +281,42 @@ fn parse_device_spec(s: &str) -> anyhow::Result<DeviceSpec> {
         (derive_device_id(head), head.to_string())
     };
 
-    let mut spec = DeviceSpec {
-        id,
-        path,
-        baud: None,
-        data_bits: None,
-        parity: None,
-        stop_bits: None,
-        flow_control: None,
-        pty: None,
-        shell: None,
-        prompt: None,
-        newline: None,
-    };
-
+    let mut spec = DeviceSpec { id, path, ..Default::default() };
     for kv in parts {
-        // `pty` may appear bare (no value) → default link path.
-        if kv.trim() == "pty" {
-            spec.pty = Some(String::new());
-            continue;
+        match kv.split_once('=') {
+            Some((k, v)) => spec.set(k.trim(), Some(v))?,
+            None => spec.set(kv.trim(), None)?,
         }
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("expected key=value, got {kv:?} in -D spec"))?;
-        match k.trim() {
+    }
+    Ok(spec)
+}
+
+impl DeviceSpec {
+    /// A device of the config file. Takes the same keys as an inline spec.
+    fn from_entry(e: &config::DeviceEntry) -> anyhow::Result<Self> {
+        let mut spec = DeviceSpec {
+            id: e.id.clone(),
+            path: e.port.clone(),
+            may_be_absent: true,
+            ..Default::default()
+        };
+        for (k, v) in &e.options {
+            spec.set(k, v.as_deref()).with_context(|| format!("device {:?}", e.id))?;
+        }
+        Ok(spec)
+    }
+
+    /// Apply one setting. Without a value it is a bare flag, like `pty`.
+    fn set(&mut self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        let spec = self;
+        // `pty` may appear bare (no value) → default link path.
+        if key == "pty" && value.is_none() {
+            spec.pty = Some(String::new());
+            return Ok(());
+        }
+        let v = value.ok_or_else(|| anyhow::anyhow!("expected key=value, got {key:?} in -D spec"))?;
+        match key {
+            "usb" => spec.usb = Some(v.parse().map_err(anyhow::Error::msg)?),
             "baud" => {
                 spec.baud = Some(
                     v.parse()
@@ -312,7 +351,7 @@ fn parse_device_spec(s: &str) -> anyhow::Result<DeviceSpec> {
             }
             "prompt" => {
                 if v.is_empty() {
-                    anyhow::bail!("empty prompt in -D spec {s:?}");
+                    anyhow::bail!("empty prompt for device {:?}", spec.id);
                 }
                 spec.prompt = Some(v.to_string());
             }
@@ -325,10 +364,10 @@ fn parse_device_spec(s: &str) -> anyhow::Result<DeviceSpec> {
                 }
                 spec.newline = Some(v.to_string());
             }
-            other => anyhow::bail!("unknown key {other:?} in -D spec {s:?}"),
+            other => anyhow::bail!("unknown key {other:?} for device {:?}", spec.id),
         }
+        Ok(())
     }
-    Ok(spec)
 }
 
 /// Resolve the effective UDS socket path, given the (optional) explicit
@@ -503,7 +542,34 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // Parse every -D spec, or else the config file. The first becomes the
+    // default device.
+    let specs: Vec<DeviceSpec> = if args.devices.is_empty() {
+        let path = args.config.clone().or_else(config::default_path);
+        let path = path.filter(|p| args.config.is_some() || p.exists()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "which serial port? Give one with -D /dev/ttyUSB0, or set your boards up once \
+                 with `tether start`"
+            )
+        })?;
+        let c = config::Config::load(&path).map_err(anyhow::Error::msg)?;
+        if c.devices.is_empty() {
+            anyhow::bail!("{} has no [device.NAME]", path.display());
+        }
+        args.baud = c.baud.unwrap_or(args.baud);
+        args.buffer_capacity = c.buffer_capacity.unwrap_or(args.buffer_capacity);
+        if args.tcp.is_none() {
+            args.tcp = c.tcp;
+        }
+        if args.tcp.is_some() && args.auth_token.is_none() {
+            args.auth_token = c.auth_token;
+        }
+        c.devices.iter().map(DeviceSpec::from_entry).collect::<Result<_>>()?
+    } else {
+        args.devices.iter().map(|s| parse_device_spec(s)).collect::<Result<_>>()?
+    };
 
     if args.no_uds && args.tcp.is_none() {
         anyhow::bail!("--no-uds requires --tcp; otherwise the daemon has no listener");
@@ -512,7 +578,7 @@ async fn main() -> Result<()> {
     let socket_path = resolve_socket(args.socket.as_ref(), args.name.as_deref());
     // Before touching any port: taking over a live daemon's socket would cut it
     // off from new clients while it keeps the port.
-    if !args.no_uds && std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
+    if !args.no_uds && !args.check_config && std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
         anyhow::bail!(
             "another tetherd is already listening on {}. Use it with `tether`, stop it first, \
              or give this one its own --name",
@@ -530,16 +596,6 @@ async fn main() -> Result<()> {
     let g_flow = SerialFlow::parse(&args.flow_control)
         .ok_or_else(|| anyhow::anyhow!("invalid --flow-control {:?}", args.flow_control))?;
 
-    // Parse every -D spec, then build one Device per spec. The first -D
-    // becomes the default device.
-    let specs: Vec<DeviceSpec> = args
-        .devices
-        .iter()
-        .map(|s| parse_device_spec(s))
-        .collect::<Result<_, _>>()?;
-    if specs.is_empty() {
-        anyhow::bail!("at least one -D / --device must be given");
-    }
     {
         // Reject duplicate ids early — easy mistake when mixing implicit and
         // explicit forms.
@@ -558,6 +614,7 @@ async fn main() -> Result<()> {
     let mut devices_map: std::collections::HashMap<String, Arc<crate::state::Device>> =
         std::collections::HashMap::new();
     let mut serial_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let boards = Arc::new(serial::Boards::default());
 
     for spec in specs {
         let data_bits = match spec.data_bits {
@@ -582,7 +639,7 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("invalid flow {s:?} in -D {:?}", spec.id))?,
             None => g_flow,
         };
-        let cfg = SerialConfig {
+        let mut cfg = SerialConfig {
             path: spec.path.clone(),
             baud: spec.baud.unwrap_or(args.baud),
             data_bits,
@@ -590,15 +647,25 @@ async fn main() -> Result<()> {
             stop_bits,
             flow_control,
         };
-        let cfg_shared = Arc::new(parking_lot::Mutex::new(cfg.clone()));
+        if args.check_config {
+            continue;
+        }
+        let target = ports::Target {
+            path: spec.path.clone(),
+            usb: spec.usb.clone(),
+            pinned: spec.usb.is_some(),
+        };
+        let locator = serial::Locator::new(&spec.id, target, boards.clone(), ports::usb_ports);
 
         // Fail fast on this device's open before starting the others.
-        {
+        if !spec.may_be_absent {
+            cfg.path = locator.find().with_context(|| format!("device {:?}", spec.id))?;
             let port = SerialPort::open(&cfg)
                 .await
                 .with_context(|| format!("opening serial {} for device {:?}", spec.path, spec.id))?;
             drop(port);
         }
+        let cfg_shared = Arc::new(parking_lot::Mutex::new(cfg));
 
         let buffer = RingBuffer::new(args.buffer_capacity);
         let device_state = Arc::new(parking_lot::Mutex::new(
@@ -609,6 +676,7 @@ async fn main() -> Result<()> {
         let (events_tx, _) =
             tokio::sync::broadcast::channel::<crate::state::DeviceEvent>(32);
         let (writer, serial_control, task) = serial::spawn(
+            locator,
             cfg_shared.clone(),
             buffer.clone(),
             device_state.clone(),
@@ -682,6 +750,9 @@ async fn main() -> Result<()> {
         devices_map.insert(spec.id.clone(), device);
     }
     let _serial_tasks = serial_tasks;
+    if args.check_config {
+        return Ok(());
+    }
 
     // Resolve the auth token. Generate one if --tcp is enabled without --auth-token.
     let auth_token: Option<Arc<String>> = if args.tcp.is_some() {

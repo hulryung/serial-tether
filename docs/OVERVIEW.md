@@ -116,7 +116,7 @@ matches or stop streaming during a `run`.
 ### a) Single-machine, single user
 
 ```
-tetherd -D /dev/ttyUSB0 -b 115200          # daemon
+tether start /dev/ttyUSB0 -b 115200        # daemon, in the background
 tether                                      # interactive shell, same machine
 ```
 
@@ -136,7 +136,7 @@ tether exec "version"
 ```
 
 The agent's commands join the daemon behind your terminal, and you see everything
-they do. Run `tetherd -D /dev/ttyUSB0` yourself instead if the port should stay
+they do. Run `tether start` instead if the port should stay
 available after you quit. While an `exec` or `run` is in progress other `exec`s
 and `run`s wait their turn. What you type is not held back, so wait for the
 prompt before you type.

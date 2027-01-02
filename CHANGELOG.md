@@ -8,7 +8,28 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+Set the boards up once, and keep them available.
+
+### Added
+- **`tether start` and `tether stop`** run the daemon in the background.
+  `tether start board0=/dev/ttyUSB0 -b 921600` saves the board in
+  `~/.config/tether/config.toml`; afterwards `tether start` is enough.
+- **A config file** for board names, speeds and all other `-D` settings. `tetherd`
+  without `-D` reads it too. Boards in it may be unplugged when the daemon starts.
+- **A replugged board is found under its new name** (`ttyUSB0` back as `ttyUSB1`),
+  by its USB vendor, product and serial number. Boards saved by `tether start` are
+  only ever opened by that identity, so another adapter that got the old name
+  isn't mistaken for it. `usb=` does the same in a `-D` spec.
+- `tether status` says why a port isn't open. Protocol: `connect_error` on devices.
+
+### Changed
+- A missing port is looked for every 2 s at most, instead of 10 s, and logged once
+  instead of at every attempt.
+- `tetherd` without `-D` and without a config file exits 1 instead of 2.
+
+### Tested on
+- PTYs standing in for boards, with a made-up list of USB ports for the renaming.
+  **Not yet with a real adapter being replugged.**
 
 ## [0.13.0] — 2027-01-01
 
