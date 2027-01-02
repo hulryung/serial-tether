@@ -8,7 +8,21 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+### Added
+- **`tools/board_check.py`** tries `tether` on a real board and reports what works:
+  recognising the console, output and exit status, repeated and parallel commands,
+  long output, timeouts, reboot, and ESP32 resets. See `docs/BOARD_TESTING.md`.
+
+### Fixed
+Found by running real U-Boot, Linux and `bash` consoles. Restart `tetherd` after
+upgrading.
+- **`run` without `-u` timed out on Linux** after a `cd`, and in `bash` after any
+  command that prints nothing.
+- **A prompt that sets the window title** was recognised with the title in it, and
+  the title showed up in output.
+- **A slow U-Boot command that timed out was blamed on a missing hush parser.** The
+  message now says that the command is still running.
+- **`exec` at a login prompt** now says that the device is waiting for a login.
 
 ## [0.13.0] — 2027-01-01
 

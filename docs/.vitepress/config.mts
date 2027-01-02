@@ -88,6 +88,7 @@ export default defineConfig({
           { text: 'Architecture', link: '/OVERVIEW' },
           { text: 'Wire Protocol', link: '/PROTOCOL' },
           { text: 'exec on non-POSIX shells', link: '/EXEC_NONPOSIX_SHELLS' },
+          { text: 'Testing on a real board', link: '/BOARD_TESTING' },
         ],
       },
       {

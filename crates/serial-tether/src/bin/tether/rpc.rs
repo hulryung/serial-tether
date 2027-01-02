@@ -125,7 +125,13 @@ impl Personality {
             return Some(p.clone());
         }
         match &self.seen_prompt {
-            Some(seen) => Some(format!("(?m)^{}", regex::escape(seen))),
+            // A plain prompt is redrawn after a CR for every key typed (ESP-IDF),
+            // so there only a new line counts. Bash puts a CR in front of its
+            // prompt when the command printed nothing (bracketed paste).
+            Some(seen) if self.at_plain_prompt() || self.shell != "posix" => {
+                Some(format!("(?m)^{}", regex::escape(seen)))
+            }
+            Some(seen) => Some(format!("(?m)^\\r?{}", seen_prompt_regex(seen))),
             None if self.shell == "nsh" => Some("(?m)^nsh> ".into()),
             None => None,
         }
@@ -150,6 +156,23 @@ impl Personality {
             seen_prompt: text("detected_prompt"),
             newline,
         }
+    }
+}
+
+/// Regex for a shell prompt seen as `seen`. In `root@board:/etc# ` the directory may
+/// change with the very command whose end we are waiting for (`cd`).
+fn seen_prompt_regex(seen: &str) -> String {
+    let end = seen.trim_end();
+    let dir = end
+        .find([':', ' '])
+        .filter(|&i| end[i + 1..].starts_with(['~', '/']) && end.ends_with(['#', '$']));
+    match dir {
+        Some(i) => {
+            let sign = end[i + 1..].trim_end_matches(['#', '$']).trim_end().len() + i + 1;
+            let (head, tail) = (regex::escape(&seen[..=i]), regex::escape(&seen[sign..]));
+            format!("{head}[~/][^\\r\\n]*?{tail}")
+        }
+        None => regex::escape(seen),
     }
 }
 
@@ -378,4 +401,34 @@ pub fn map_rpc_error(code: i32, msg: String, data: Option<Value>) -> CliError {
 pub fn is_method_not_found(e: &CliError) -> bool {
     use tether_protocol::error::ErrorCode as E;
     matches!(e, CliError::Protocol(msg) if msg.starts_with(&format!("rpc {}: ", E::MethodNotFound.as_i32())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_matches_after_cd_and_a_bare_cr() {
+        let hit = |seen: &str, now: &str| {
+            let p = Personality {
+                shell: "posix".into(),
+                prompt: None,
+                seen_prompt: Some(seen.into()),
+                newline: None,
+            };
+            regex::Regex::new(&p.prompt_regex().unwrap()).unwrap().is_match(now)
+        };
+        assert!(hit("root@board:~# ", "\r\nroot@board:/etc# "));
+        assert!(hit("pi@rpi:~ $ ", "\r\npi@rpi:/var/log $ "));
+        assert!(hit("root@board:/a b# ", "root@board:~# "));
+        assert!(!hit("root@board:~# ", "root@other:~# "));
+        assert!(!hit("root@board:~# ", "root@board:/etc"));
+        assert!(!hit("pi@rpi:~ $ ", "pi@rpi:/var#1 is a file"));
+        assert!(hit("uart:~$ ", "uart:~$ "));
+        assert!(hit("=> ", "\r\n=> "));
+        assert!(!hit("# ", "a # b"));
+        // Bash after a command without output; ESP-IDF while typing.
+        assert!(hit("pi@rpi:~ $ ", "\r\n\rpi@rpi:/etc $ "));
+        assert!(!hit("esp32> ", "\resp32> h"));
+    }
 }

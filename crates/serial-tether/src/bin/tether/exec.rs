@@ -301,7 +301,23 @@ pub fn exec_timeout_hint(
              daemon with `shell=nsh` on this device."
         );
     }
-    if printed.contains("Unknown command") || personality.shell == "uboot" {
+    let waiting_at = printed.trim_end().rsplit(['\n', '\r']).next().unwrap_or("");
+    if waiting_at.ends_with("login:") || waiting_at.ends_with("Password:") {
+        return format!(
+            "{head}: the device is waiting for a login, and took the command for a name or a \
+             password. Log in first, with `tether{dflag}`, and run it again."
+        );
+    }
+    // Once the begin marker was printed, the shell did understand the wrapper.
+    let started = framing.kind == FramingKind::Posix && printed.contains(&framing.marker);
+    if started && personality.shell == "uboot" {
+        return format!(
+            "{head}: the command is still running. Raise --timeout-ms for slow commands. U-Boot \
+             drops what is typed while it is busy, so wait for its prompt before the next one \
+             (`tether{dflag} log`)."
+        );
+    }
+    if !started && (printed.contains("Unknown command") || personality.shell == "uboot") {
         return format!(
             "{head}: this looks like U-Boot without the hush parser, which `exec` needs.\n  \
              Use: tether{dflag} run \"{cmd}\" -u \"=> \" --newline cr\n  \
@@ -341,6 +357,26 @@ mod tests {
         assert!(begin.starts_with("TETHEREXECBEG"));
         // Tolerant end regex: any non-space status token, not just digits.
         assert!(end_re.contains("=(\\S+)"), "end regex should be tolerant: {end_re}");
+    }
+
+    #[test]
+    fn timeout_hint_tells_busy_and_login_from_a_missing_parser() {
+        let hint = |shell: &str, printed: &str| {
+            let p = Personality {
+                shell: shell.into(),
+                prompt: None,
+                seen_prompt: None,
+                newline: None,
+            };
+            let f = Framing::choose("sleep 8", &p, "cr").unwrap();
+            let printed = printed.replace("BEGIN", &f.marker);
+            exec_timeout_hint(5000, &printed, &f, &p, "", "sleep 8")
+        };
+        assert!(hint("uboot", "echo ...\r\nBEGIN\r\n").contains("still running"));
+        assert!(hint("uboot", "Unknown command 'echo'\r\n=> ").contains("hush parser"));
+        assert!(hint("posix", "echo ...\r\nPassword: ").contains("waiting for a login"));
+        assert!(hint("posix", "Login incorrect\r\nboard login: ").contains("waiting for a login"));
+        assert!(hint("posix", "BEGIN\r\nUnknown command\r\n").contains("still running"));
     }
 
     #[test]

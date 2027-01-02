@@ -202,6 +202,8 @@ tether -d <id> config --baud 115200   # change it live, no daemon restart
 **Cause, in order of likelihood:**
 1. The command is simply slow, or waits for input. It may still be running.
 2. The device isn't at a prompt: still booting, waiting for a login, or hung.
+   U-Boot also drops what is typed while it is busy, so after a timeout wait for
+   its prompt before the next command.
 3. Wrong baud rate: `tether log` shows garbage.
 4. The console was recognised wrongly, or never printed a prompt since the
    daemon started. `tether status` shows what it was taken for.
