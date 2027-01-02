@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+use crate::history::{parse_record, EVENT, INPUT};
 use crate::reset::esp32_line_hint;
 
 pub fn print_json_or_pairs(v: &Value, force_json: bool) {
@@ -40,6 +41,44 @@ pub fn print_log(v: &Value, lines: Option<usize>, missed: bool, force_json: bool
     print!("{out}");
     if !out.is_empty() && !out.ends_with('\n') {
         println!();
+    }
+}
+
+/// Result of `log --since ...`: lines of the log file. `limit` is how many
+/// were asked for, if that was limited.
+pub fn print_history(text: &str, truncated: bool, limit: Option<usize>, log_dir: &str, force_json: bool) {
+    if force_json {
+        let entries: Vec<Value> = text
+            .lines()
+            .filter_map(|line| {
+                let (_, kind, text) = parse_record(line)?;
+                let mut v = json!({"time": line.split(' ').next()});
+                let (name, text) = match kind {
+                    INPUT => {
+                        let (from, text) = text.strip_prefix('[')?.split_once(']')?;
+                        v["from"] = json!(from);
+                        ("input", text.strip_prefix(' ').unwrap_or(text))
+                    }
+                    EVENT => ("event", text),
+                    _ => ("output", text),
+                };
+                v["kind"] = json!(name);
+                v["text"] = json!(text);
+                Some(v)
+            })
+            .collect();
+        let v = json!({"entries": entries, "truncated": truncated, "log_dir": log_dir});
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+        return;
+    }
+    print!("{text}");
+    if truncated && limit.is_none_or(|n| text.lines().count() < n) {
+        eprintln!(
+            "tether: older lines match too. Narrow it with --until or --grep, raise \
+             --max-output-bytes, or read the files in {log_dir}"
+        );
+    } else if text.is_empty() {
+        eprintln!("tether: nothing in the log matches");
     }
 }
 
@@ -85,6 +124,7 @@ pub fn print_status(v: &Value, only: Option<&str>, force_json: bool) {
         let names: Vec<String> = sessions.iter().map(name).collect();
         let names = if names.is_empty() { "none".into() } else { names.join(", ") };
         println!("clients:  {names}");
+        println!("log:      {}", row["log_dir"].as_str().unwrap_or("no file"));
     }
 }
 

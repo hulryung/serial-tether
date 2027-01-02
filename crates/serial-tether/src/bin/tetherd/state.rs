@@ -134,6 +134,7 @@ pub struct Device {
     /// and as the key in `DaemonState.devices`.
     pub id: String,
     pub buffer: RingBuffer,
+    pub log: crate::log::DeviceLog,
     pub writer: SerialWriter,
     pub serial_control: SerialControl,
     /// The serial owner task is the authoritative writer; RPC handlers read

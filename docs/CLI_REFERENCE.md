@@ -131,6 +131,32 @@ tether log                      # the last 100 lines
 tether --json log -n 20         # with end_seq, to continue from later
 ```
 
+**From the log file.** The daemon also writes everything to a file (see
+[`tetherd`](#log-file)). Any of these flags reads that instead of the buffer, so it
+goes back further than the buffer and past a restart:
+
+| Flag | Meaning |
+|---|---|
+| `--since <TIME>` | From this time on: `30m`, `8h`, `2d` (ago), `03:00` (the last time it was that), `"2027-01-03 03:00"`, `2027-01-03`, or RFC 3339. |
+| `--until <TIME>` | Up to this time. |
+| `--grep <REGEX>` | Only matching lines. `(?i)` ignores case. The sender counts as part of the line. |
+| `--history` | The log file without a filter. |
+
+`-n` defaults to 100 with `--history` or `--until` alone, and to no limit with
+`--since` or `--grep`. If more matches than `--max-output-bytes` (here at most
+393216), the newest are printed and a line on stderr says so.
+
+If no daemon is running on this machine, `tether` reads the files itself, from
+the default directory or `TETHER_LOG_DIR`.
+
+```sh
+tether log --since 8h --grep '(?i)panic|error'
+tether log --since 03:10 --until 03:15
+```
+
+With `--json`: `{entries: [{time, kind, text, from}], truncated, log_dir}`, where
+`kind` is `output`, `input` or `event`, and `from` is only there for `input`.
+
 #### `sync`
 
 Send CR and wait until the device goes idle; print the last line as a prompt
@@ -551,6 +577,41 @@ tetherd --device <[ID=]PATH[,KEY=VAL...]> [OPTIONS]
 | `--tcp [<HOST:PORT>]` | off | Also listen on TCP. Bare `--tcp` = `0.0.0.0:5557`. |
 | `--auth-token <TOKEN>` | random, logged | Auth token for TCP clients. |
 | `--buffer-capacity <BYTES>` | `65536` | Ring buffer size per device. |
+| `--log-dir <DIR>` | `~/Library/Logs/tether` (macOS), `$XDG_STATE_HOME/tether/log` or `~/.local/state/tether/log` (Linux) | Where the [log files](#log-file) go. Same as `TETHER_LOG_DIR`. |
+| `--log-max-mb <MB>` | `100` | Per device; the oldest files are deleted beyond this. |
+| `--no-log` | off | Keep no log files. Same as `TETHER_NO_LOG=1`. |
+
+### Log file
+
+`tetherd` writes what each device prints, and everything sent to it, to
+`<log-dir>/<device id>/<start time>-<pid>.log`. So does the private daemon behind
+`tether /dev/ttyUSB0`. Read it with [`tether log --since`](#log), `grep` or `less`:
+
+```
+2027-01-03T03:12:45.123+09:00 < Kernel panic - not syncing
+2027-01-03T08:30:02.410+09:00 > [tether exec kim@mac] dmesg
+2027-01-03T08:31:10.007+09:00 * disconnected: EOF
+```
+
+- **`<` from the device.** The time is when the line began. Colour codes are
+  removed; bytes that aren't text appear as `\x00`. A line the device leaves
+  unfinished for a second (a prompt, the last words before a hang) is written as
+  it is, and the rest of it as a line of its own.
+- **`>` to the device**, one line per Enter, with the command used (`tether shell`
+  is someone typing) and `TETHER_USER` or `user@host`. The name is what the client
+  says, so it is no proof. Large binary transfers are only counted.
+- **`*` what happened to the port**: connected, disconnected, reset through
+  DTR/RTS, BREAK, changed settings, `tetherd` started and stopped.
+
+**Passwords.** What is typed while the device's line ends like `Password:` is not
+written. That is a guess from the text: a secret typed anywhere else, or printed by
+the device, does end up in the file. Files can only be read by the user who runs
+`tetherd`, but over `--tcp` anyone with the token can read them through
+`tether log`. `--no-log` turns them off.
+
+**Size.** A new file begins every `--log-max-mb` / 10; the oldest are deleted. You
+can delete files at any time, also while `tetherd` runs. If the disk is full or
+slow, `tetherd` carries on, and the log says how much is missing.
 
 ### `-D` spec forms
 
@@ -631,6 +692,9 @@ as text on stderr.
 |---|---|
 | `TETHER_SOCKET` | Same as `--socket`. Ignored with `-s`, `--name` or `-D`. |
 | `TETHER_DEVICE` | Same as `--device-id`. Ignored with `-d` or `-D`. |
+| `TETHER_USER` | Your name in the log file, next to what you type. Default: `user@host`. |
+| `TETHER_LOG_DIR` | Where the log files are: same as `tetherd --log-dir`. `tether log --since` uses it when no daemon is running. |
+| `TETHER_NO_LOG=1` | Same as `tetherd --no-log`; also applies to `tether /dev/ttyUSB0`. |
 | `TETHER_NONINTERACTIVE=1` | Same as `--no-interactive`. |
 | `TETHER_AUTH_TOKEN` | Same as `--auth-token` (client-side, for TCP transport). |
 | `TETHER_PTY` | Set by `tether pty -- <EXEC>...` in the spawned child's environment to the virtual port's path (in addition to `{}` substitution in its args). |

@@ -44,6 +44,7 @@ keys. While it is open, in any other terminal:
 tether tail                   # watch only
 tether status                 # what is connected, and who is using it
 tether log                    # what the board printed so far
+tether log --since 8h         # the whole night, with times and who typed what
 tether exec "uname -a"        # one command: prints its output, exits with its status
 ```
 
@@ -78,6 +79,19 @@ tetherd -D /dev/ttyUSB0 -b 115200
 ```
 
 Every command above then works the same way.
+
+**The log file:** everything the board prints and everyone types is also kept in
+`~/Library/Logs/tether` (macOS) or `~/.local/state/tether/log` (Linux), with the
+time and the sender. It survives a restart, so a crash during the night can be
+looked at in the morning, by you or by your agent:
+
+```
+2027-01-03T03:12:45.123+09:00 < Kernel panic - not syncing
+2027-01-03T08:30:02.410+09:00 > [tether exec kim@mac] dmesg
+```
+
+Each device keeps its newest 100 MB (`--log-max-mb`). Only your user can read the
+files, and what is typed at a password prompt is left out. `--no-log` turns it off.
 
 **Several boards:** repeat `-D` with names, and pick one with `-d`:
 

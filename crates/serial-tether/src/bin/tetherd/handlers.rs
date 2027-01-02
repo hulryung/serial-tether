@@ -10,7 +10,7 @@ use tether_protocol::{
     AckResult, AttachParams, AttachResult, BufferInfo, ConnectDeviceResult, DetachParams,
     DeviceInfo, DeviceSummary, DeviceTarget, DisconnectDeviceResult, DriveLinesParams, ExpectMatch,
     ExpectParams, HelloParams, HelloResult, ListDevicesResult, ListPortsResult, LockParams, LockResult,
-    PortInfo, ProtocolError, ReadModemStatusResult, RunParams, SendBreakParams, SendParams,
+    PortInfo, ProtocolError, ReadLogParams, ReadLogResult, ReadModemStatusResult, RunParams, SendBreakParams, SendParams,
     SendResult, SetDeviceParams, SetDeviceResult, SetLineParams, StatusResult, UnlockParams,
     UnlockResult,
 };
@@ -130,7 +130,7 @@ pub async fn hello(
             ));
         }
     }
-    conn.set_initialized(p.client.kind.clone());
+    conn.set_initialized(p.client.kind.clone(), p.client.user.clone());
     // For multi-device daemons: hello returns the *default* device's info
     // for backwards compatibility. v0.7 clients see the same shape they
     // always did. v0.8 clients should call `list_devices` to enumerate.
@@ -217,6 +217,16 @@ pub async fn detach(
     Ok(json!({}))
 }
 
+/// How the log names a session.
+fn session_sender(conn: &ConnState, session: &parking_lot::Mutex<crate::session::Session>) -> String {
+    conn.sender(session.lock().label.as_deref().unwrap_or("unnamed client"))
+}
+
+/// Note in the log what someone is about to do to the port.
+fn log_action(conn: &ConnState, device: &crate::state::Device, what: &str) {
+    device.log.event(format!("{what}{}", conn.by()));
+}
+
 pub async fn send(
     state: &DaemonState,
     conn: &ConnState,
@@ -228,9 +238,10 @@ pub async fn send(
     let device = state.device_for_session(&p.session_id)?;
     reject_if_exclusively_locked(&device.lock, &p.session_id)?;
     let n = bytes.len() as u64;
+    let sender = session_sender(conn, &session);
     let sent_at_seq = device
         .writer
-        .write(bytes)
+        .write(&sender, bytes)
         .await
         .map_err(writer_error_to_proto)?;
     if p.eat_echo {
@@ -291,9 +302,10 @@ pub async fn run(
     };
 
     let started = Instant::now();
+    let sender = session_sender(conn, &session);
     let sent_at_seq = device
         .writer
-        .write(bytes.clone())
+        .write(&sender, bytes.clone())
         .await
         .map_err(writer_error_to_proto)?;
 
@@ -392,6 +404,7 @@ pub async fn status(
             },
             sessions: dev_sessions,
             explicitly_disconnected,
+            log_dir: dev.log.dir().map(|d| d.display().to_string()),
         });
     }
 
@@ -436,7 +449,7 @@ pub async fn status(
 ///   `device_connected: bool` — final device state on return.
 pub async fn reconnect(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: tether_protocol::ReconnectParams = match params {
@@ -450,6 +463,7 @@ pub async fn reconnect(
     };
     let device = state.resolve_device(p.device_id.as_deref())?;
 
+    log_action(conn, &device, "reopening the port");
     // Subscribe to the next "reconnected" pulse *before* we fire the kick,
     // so we can't miss the signal even if the serial task is fast.
     let waiter = device.reconnected.notified();
@@ -549,7 +563,7 @@ pub async fn list_ports(
 /// `UnsupportedSerialOp` and the device's settings stay unchanged.
 pub async fn set_device(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: SetDeviceParams = parse_params(params)?;
@@ -623,6 +637,15 @@ pub async fn set_device(
 
     let device = device_info(&target);
 
+    log_action(
+        conn,
+        &target,
+        &format!(
+            "settings are now {} baud, {} data bits, parity {}, {} stop bits, flow control {}",
+            device.baud, device.data_bits, device.parity, device.stop_bits, device.flow_control
+        ),
+    );
+
     // Notify all attached clients about the live config change so UIs can
     // refresh without polling. Mirrors the existing connect/disconnect
     // notifications.
@@ -693,6 +716,39 @@ pub async fn list_devices(
     .unwrap())
 }
 
+/// Read back the log file (`log.rs` writes it).
+pub async fn read_log(
+    state: &DaemonState,
+    _conn: &ConnState,
+    params: Option<Value>,
+) -> Result<Value, ProtocolError> {
+    let p: ReadLogParams = parse_params(params.or_else(|| Some(json!({}))))?;
+    let device = state.resolve_device(p.device_id.as_deref())?;
+    let Some(dir) = device.log.dir().map(std::path::Path::to_path_buf) else {
+        return Err(err_with(ErrorCode::InvalidRequest, "this tetherd keeps no log file"));
+    };
+    let invalid = |what: &str, e: String| err_with(ErrorCode::InvalidParams, format!("{what}: {e}"));
+    let time = |what: &str, s: Option<String>| {
+        s.map(|s| chrono::DateTime::parse_from_rfc3339(&s).map_err(|e| invalid(what, e.to_string())))
+            .transpose()
+    };
+    let query = crate::history::Query {
+        since: time("since", p.since)?,
+        until: time("until", p.until)?,
+        grep: p.grep.map(|g| regex::Regex::new(&g).map_err(|e| invalid("grep", e.to_string()))).transpose()?,
+        lines: p.lines.map(|n| n as usize),
+        // The reply is one line of at most 1 MiB; quotes and backslashes take
+        // two bytes there.
+        max_bytes: p.max_bytes.unwrap_or(65536).min(384 * 1024) as usize,
+    };
+    let log_dir = dir.display().to_string();
+    let (text, truncated) = tokio::task::spawn_blocking(move || crate::history::read(&dir, &query))
+        .await
+        .map_err(|e| err_with(ErrorCode::InternalError, e.to_string()))?
+        .map_err(|e| err_with(ErrorCode::InternalError, format!("reading {log_dir}: {e}")))?;
+    Ok(serde_json::to_value(ReadLogResult { text, truncated, log_dir }).unwrap())
+}
+
 /// Map an io::Error from a serial-control RPC into the right protocol
 /// error code. Used by send_break / set_dtr / set_rts / read_modem.
 fn ctrl_io_to_proto(e: std::io::Error) -> ProtocolError {
@@ -712,11 +768,12 @@ fn ctrl_io_to_proto(e: std::io::Error) -> ProtocolError {
 
 pub async fn send_break(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: SendBreakParams = parse_params(params)?;
     let device = state.resolve_device(p.device_id.as_deref())?;
+    log_action(conn, &device, &format!("BREAK for {} ms", p.duration_ms));
     device
         .serial_control
         .send_break(p.duration_ms)
@@ -727,11 +784,12 @@ pub async fn send_break(
 
 pub async fn set_dtr(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: SetLineParams = parse_params(params)?;
     let device = state.resolve_device(p.device_id.as_deref())?;
+    log_action(conn, &device, if p.on { "DTR on" } else { "DTR off" });
     device
         .serial_control
         .set_dtr(p.on)
@@ -742,11 +800,12 @@ pub async fn set_dtr(
 
 pub async fn set_rts(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: SetLineParams = parse_params(params)?;
     let device = state.resolve_device(p.device_id.as_deref())?;
+    log_action(conn, &device, if p.on { "RTS on" } else { "RTS off" });
     device
         .serial_control
         .set_rts(p.on)
@@ -755,13 +814,27 @@ pub async fn set_rts(
     Ok(serde_json::to_value(AckResult { ok: true }).unwrap())
 }
 
+/// `dtr=0 rts=1, wait 100 ms, dtr=1`
+fn describe_steps(steps: &[tether_protocol::LineStep]) -> String {
+    let mut parts = Vec::new();
+    for s in steps {
+        let line = |name: &str, v: Option<bool>| v.map(|on| format!("{name}={}", u8::from(on)));
+        let lines: Vec<String> = [line("dtr", s.dtr), line("rts", s.rts)].into_iter().flatten().collect();
+        if !lines.is_empty() {
+            parts.push(lines.join(" "));
+        }
+        parts.extend(s.wait_ms.map(|ms| format!("wait {ms} ms")));
+    }
+    parts.join(", ")
+}
+
 /// Upper bound on a `drive_lines` sequence: other control requests and writes
 /// to the device queue behind it.
 const MAX_LINE_SEQUENCE_MS: u64 = 60_000;
 
 pub async fn drive_lines(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: DriveLinesParams = parse_params(params)?;
@@ -776,6 +849,7 @@ pub async fn drive_lines(
             format!("waits add up to {total} ms; the limit is {MAX_LINE_SEQUENCE_MS}"),
         ));
     }
+    log_action(conn, &device, &format!("DTR/RTS sequence: {}", describe_steps(&p.steps)));
     device
         .serial_control
         .drive_lines(p.steps)
@@ -809,11 +883,12 @@ pub async fn read_modem_status(
 
 pub async fn disconnect_device(
     state: &DaemonState,
-    _conn: &ConnState,
+    conn: &ConnState,
     params: Option<Value>,
 ) -> Result<Value, ProtocolError> {
     let p: DeviceTarget = parse_params(params)?;
     let device = state.resolve_device(p.device_id.as_deref())?;
+    log_action(conn, &device, "releasing the port");
     device
         .serial_control
         .disconnect()
@@ -1233,7 +1308,7 @@ fn unfinished_escape(bytes: &[u8]) -> &[u8] {
 }
 
 /// Strip CSI escapes plus single-character ESC sequences.
-fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
+pub fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
     strip_ansi_mapped(input).0
 }
 

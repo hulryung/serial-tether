@@ -19,6 +19,15 @@ tether log                  # what the board printed before you looked (last 100
 tether log -n 500           # further back: boot log, crash dump
 ```
 
+Something happened hours ago, or the daemon was restarted? `log` also reads the
+log file, which has the time of every line (`<` from the board), who typed what
+(`>`), and when the port came and went (`*`):
+
+```sh
+tether log --since 8h --grep '(?i)panic|fault|assert|reset'   # when was it?
+tether log --since 03:10 --until 03:15                        # what led to it?
+```
+
 - "daemon serves N devices": add `-d <id>`; `tether list-devices` shows the ids.
 - No daemon found: ask the person to run `tether /dev/ttyUSB0` and leave it
   open, or start `tetherd -D /dev/ttyUSB0` yourself. `tether ports` lists ports.
@@ -109,6 +118,7 @@ Remote board or fixed device: set these once instead of passing flags.
 
 ```sh
 export TETHER_SOCKET=tcp://lab-host:5557  TETHER_AUTH_TOKEN=...  TETHER_DEVICE=board1
+export TETHER_USER=claude                 # your name in the log, next to what you typed
 ```
 
 Every flag: `tether <command> --help`.

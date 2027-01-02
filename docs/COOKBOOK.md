@@ -39,6 +39,10 @@ buffer *before* following live — useful when the board already booted by the
 time you thought to start `tail`. `--from now` (the default) skips the replay
 and only shows new output.
 
+To look at something that already happened, there is no need to have recorded it:
+`tether log --since 8h` reads the daemon's own log file, with times. See the
+[CLI reference](CLI_REFERENCE.md#log-file).
+
 ### 2. Two terminals on one board: shell in one, tail in the other
 
 **Goal:** interact with the board yourself while a second window shows a full

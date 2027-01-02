@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tether_protocol::LineStep;
 
 use crate::buffer::RingBuffer;
+use crate::log::DeviceLog;
 use crate::state::{DeviceEvent, DeviceEventKind, DeviceState};
 
 #[derive(Debug, Clone)]
@@ -378,6 +379,8 @@ pub struct SerialWriter {
 }
 
 struct WriteJob {
+    /// For the log.
+    sender: String,
     data: Vec<u8>,
     /// Returns the buffer's head_seq immediately before the write so the
     /// caller can pass it to a race-free `expect`.
@@ -385,11 +388,12 @@ struct WriteJob {
 }
 
 impl SerialWriter {
-    pub async fn write(&self, data: Vec<u8>) -> Result<u64, std::io::Error> {
+    /// `sender` is who the log says typed it.
+    pub async fn write(&self, sender: &str, data: Vec<u8>) -> Result<u64, std::io::Error> {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         if self
             .tx
-            .send(WriteJob { data, ack: ack_tx })
+            .send(WriteJob { sender: sender.to_string(), data, ack: ack_tx })
             .await
             .is_err()
         {
@@ -415,6 +419,7 @@ impl SerialWriter {
 pub fn spawn(
     cfg: Arc<Mutex<SerialConfig>>,
     buffer: RingBuffer,
+    log: DeviceLog,
     state: Arc<Mutex<DeviceState>>,
     force_reconnect: Arc<Notify>,
     reconnected: Arc<Notify>,
@@ -490,6 +495,7 @@ pub fn spawn(
                             prev
                         };
                         if !was_connected {
+                            log.event(format!("connected: {} at {} baud", snapshot.path, snapshot.baud));
                             // First open or coming back up — clients want to know.
                             let _ = device_events.send(DeviceEvent {
                                 kind: DeviceEventKind::Reconnected,
@@ -551,6 +557,7 @@ pub fn spawn(
             let reason = run_io_session(
                 port,
                 &buffer,
+                &log,
                 &mut rx,
                 &mut ctrl_rx,
                 &cfg,
@@ -559,6 +566,7 @@ pub fn spawn(
             )
             .await;
             tracing::warn!(reason = %reason, "serial session ended");
+            log.event(format!("disconnected: {reason}"));
             {
                 let mut s = state.lock();
                 s.connected = false;
@@ -692,6 +700,7 @@ async fn drive_lines(
     steps: Vec<LineStep>,
     ack: tokio::sync::oneshot::Sender<Result<(), std::io::Error>>,
     buffer: &RingBuffer,
+    log: &DeviceLog,
     cfg: &Mutex<SerialConfig>,
 ) -> Result<(), String> {
     if matches!(port, SerialPort::Fd(_)) {
@@ -723,6 +732,7 @@ async fn drive_lines(
             };
             let reason = match ev {
                 IoEvent::Read(Ok(n)) if n > 0 => {
+                    log.output(&read_buf[..n]);
                     buffer.push(&read_buf[..n]);
                     continue;
                 }
@@ -1035,9 +1045,11 @@ impl SerialPort {
 
 /// Per-session IO loop. Returns when the device disconnects (or we're forced
 /// to reconnect). The string is a short reason for diagnostics.
+#[allow(clippy::too_many_arguments)]
 async fn run_io_session(
     mut port: SerialPort,
     buffer: &RingBuffer,
+    log: &DeviceLog,
     rx: &mut mpsc::Receiver<WriteJob>,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     cfg: &Arc<Mutex<SerialConfig>>,
@@ -1046,7 +1058,7 @@ async fn run_io_session(
 ) -> String {
     let mut pending: Option<PendingWrite> = None;
     let reason = io_loop(
-        &mut port, &mut pending, buffer, rx, ctrl_rx, cfg, state, force_reconnect,
+        &mut port, &mut pending, buffer, log, rx, ctrl_rx, cfg, state, force_reconnect,
     )
     .await;
     if let Some(w) = pending {
@@ -1061,6 +1073,7 @@ async fn io_loop(
     port: &mut SerialPort,
     pending: &mut Option<PendingWrite>,
     buffer: &RingBuffer,
+    log: &DeviceLog,
     rx: &mut mpsc::Receiver<WriteJob>,
     ctrl_rx: &mut mpsc::Receiver<ControlMsg>,
     cfg: &Arc<Mutex<SerialConfig>>,
@@ -1083,7 +1096,7 @@ async fn io_loop(
                 let outcome = match (msg, &mut *port) {
                     // Needs the whole port: it reads while it waits.
                     (ControlMsg::DriveLines { steps, ack }, port) => {
-                        match drive_lines(port, steps, ack, buffer, cfg).await {
+                        match drive_lines(port, steps, ack, buffer, log, cfg).await {
                             Ok(()) => CtrlOutcome::Continue,
                             Err(reason) => CtrlOutcome::ExitSession(reason),
                         }
@@ -1100,7 +1113,7 @@ async fn io_loop(
                 }
             }
             job = rx.recv(), if pending.is_none() => {
-                let Some(WriteJob { data, ack }) = job else {
+                let Some(WriteJob { sender, data, ack }) = job else {
                     return "writer channel closed".into();
                 };
                 let (head_before, _) = buffer.snapshot_seqs();
@@ -1108,6 +1121,7 @@ async fn io_loop(
                     let _ = ack.send(Ok(head_before));
                     continue;
                 }
+                log.input(&sender, &data);
                 *pending = Some(PendingWrite {
                     data,
                     written: 0,
@@ -1125,6 +1139,10 @@ async fn io_loop(
                     written = w.written, total = w.data.len(),
                     "device is not accepting input; dropping write"
                 );
+                log.event(format!(
+                    "the device is not accepting input: {} of the last {} bytes sent",
+                    w.written, w.data.len()
+                ));
                 let stalled = |sent: usize, total: usize| {
                     std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -1143,7 +1161,10 @@ async fn io_loop(
             }
             ev = port.next_io(out, &mut read_buf) => match ev {
                 IoEvent::Read(Ok(0)) => return "EOF".to_string(),
-                IoEvent::Read(Ok(n)) => buffer.push(&read_buf[..n]),
+                IoEvent::Read(Ok(n)) => {
+                    log.output(&read_buf[..n]);
+                    buffer.push(&read_buf[..n]);
+                }
                 IoEvent::Read(Err(e)) => return format!("read error: {e}"),
                 IoEvent::Wrote(res) => {
                     let mut w = pending.take().expect("wrote implies a pending write");

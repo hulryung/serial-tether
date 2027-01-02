@@ -206,7 +206,7 @@ pub fn spawn_pty_bridge(
                             }
                             continue;
                         }
-                        if let Err(e) = writer.write(buf[..n].to_vec()).await {
+                        if let Err(e) = writer.write("virtual port", buf[..n].to_vec()).await {
                             tracing::debug!(device = %id, error = %e, "pty→device write failed");
                         }
                     }

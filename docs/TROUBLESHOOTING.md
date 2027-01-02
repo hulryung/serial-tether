@@ -451,6 +451,9 @@ be alive — this removes files, it doesn't check liveness for you.
 
 ### Where do logs go?
 
+- What the **device** printed and what was typed goes to the log file; `tether
+  status` shows the directory, and [`tether log --since`](CLI_REFERENCE.md#log)
+  reads it. The rest of this list is about `tetherd`'s own messages.
 - The human-readable **startup banner** (device summary, listening
   addresses, auth token) always goes to **stderr**.
 - Structured **tracing logs** (`INFO`/`WARN`/…) go to **stdout** by default,

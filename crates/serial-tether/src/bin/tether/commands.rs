@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
 use tether_protocol::{
-    ExpectParams, HelloParams, Message, NdjsonCodec, Notification, RunParams, SendParams, UntilSpec,
+    ExpectParams, HelloParams, Message, NdjsonCodec, Notification, ReadLogParams, RunParams, SendParams, UntilSpec,
 };
 
 use crate::cli::*;
@@ -17,7 +17,7 @@ use crate::connect::{interactive_allowed, maybe_pick_device};
 use crate::exec::*;
 use crate::output::*;
 #[cfg(unix)]
-use crate::pty::{pty_session, PtyOptions};
+use crate::pty::{pty_session, user_name, PtyOptions};
 use crate::reset::*;
 use crate::rpc::*;
 use crate::shell::shell_loop;
@@ -38,6 +38,7 @@ where
                 name: "tether".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 kind: "agent".into(),
+                user: Some(user_name()),
             },
             auth_token: cli.auth_token.clone(),
         })
@@ -116,7 +117,33 @@ where
             }
             print_status(&v, cli.device_id.as_deref(), cli.json);
         }
-        Cmd::Log { lines, from_seq, max_output_bytes } => {
+        Cmd::Log { from_seq: None, max_output_bytes, ref file, lines } if file.wanted() => {
+            let q = file.query()?;
+            let p = ReadLogParams {
+                device_id: cli.device_id.clone(),
+                since: q.since.map(|t| t.to_rfc3339()),
+                until: q.until.map(|t| t.to_rfc3339()),
+                grep: file.grep.clone(),
+                lines: file.line_limit(lines).map(|n| n as u64),
+                max_bytes: Some(max_output_bytes),
+            };
+            let v = call(&mut framed, &mut next_id, "read_log", serde_json::to_value(p).unwrap())
+                .await
+                .map_err(|e| match is_method_not_found(&e) {
+                    true => CliError::Protocol(
+                        "this tetherd is too old to keep a log file; restart it after upgrading".into(),
+                    ),
+                    false => e,
+                })?;
+            print_history(
+                v["text"].as_str().unwrap_or(""),
+                v["truncated"] == json!(true),
+                file.line_limit(lines),
+                v["log_dir"].as_str().unwrap_or(""),
+                cli.json,
+            );
+        }
+        Cmd::Log { lines, from_seq, max_output_bytes, .. } => {
             let session_id = attach(&mut framed, &mut next_id, "now", cli.device_id.as_deref(), "ro", &label).await?;
             let row = device_row(&mut framed, &mut next_id, cli.device_id.as_deref()).await;
             let oldest = row["buffer"]["tail_seq"].as_u64().unwrap_or(0);

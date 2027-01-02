@@ -8,7 +8,26 @@ also apply.
 
 ## [Unreleased]
 
-(Nothing yet.)
+### Upgrading
+- **`tetherd` now writes a log file by default**, and so does
+  `tether /dev/ttyUSB0`: up to 100 MB per device, in `~/Library/Logs/tether`
+  (macOS) or `~/.local/state/tether/log` (Linux). It contains what people type,
+  except at password prompts. `--no-log` or `TETHER_NO_LOG=1` turns it off.
+
+### Added
+- **A log file with the time and the sender of every line.** It keeps everything
+  the device prints, what was typed and by whom, and when the port came and went,
+  and it outlives the 64 KiB buffer and the daemon.
+- `tether log --since 8h`, `--until`, `--grep` and `--history` read it, from a
+  remote daemon too, and when no daemon is running.
+- `TETHER_USER` sets the name that appears in the log, to tell an agent from you.
+- `tetherd --log-dir`, `--log-max-mb`, `--no-log`.
+- `tether status` shows where the log is.
+- Protocol: `read_log`, `client.user` in `hello`, `log_dir` in `status`.
+
+### Changed
+- Leaving `tether /dev/ttyUSB0` ends its private daemon with SIGTERM instead of
+  SIGKILL, so that the log is complete.
 
 ## [0.13.0] — 2027-01-01
 

@@ -2,6 +2,9 @@ mod buffer;
 mod conn;
 mod console;
 mod handlers;
+#[path = "../../history.rs"]
+mod history;
+mod log;
 mod pty;
 mod serial;
 mod session;
@@ -174,6 +177,33 @@ struct Args {
     /// Ring buffer capacity in bytes per device (default 65536).
     #[arg(long, default_value_t = 65536, help_heading = "Buffer")]
     buffer_capacity: usize,
+
+    /// Where to keep the log files: everything the devices print and everyone
+    /// types, with the time. One subdirectory per device.
+    ///
+    /// Default: `~/Library/Logs/tether` on macOS, else
+    /// `~/.local/state/tether/log`. Read it with `tether log --since 8h`.
+    #[arg(long, value_name = "DIR", env = "TETHER_LOG_DIR", help_heading = "Log file")]
+    log_dir: Option<PathBuf>,
+
+    /// Delete the oldest log files when a device has more than this.
+    #[arg(
+        long,
+        value_name = "MB",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(1..=1_000_000),
+        help_heading = "Log file"
+    )]
+    log_max_mb: u64,
+
+    /// Keep no log files.
+    #[arg(
+        long,
+        env = "TETHER_NO_LOG",
+        value_parser = clap::builder::FalseyValueParser::new(),
+        help_heading = "Log file"
+    )]
+    no_log: bool,
 }
 
 fn random_token() -> String {
@@ -405,6 +435,11 @@ fn print_banner(
         }
     }
     eprintln!("  buffer     {} KiB", args.buffer_capacity / 1024);
+    let mut log_dirs: Vec<&Path> = devices.values().filter_map(|d| d.log.dir()).collect();
+    log_dirs.sort();
+    for (i, dir) in log_dirs.iter().enumerate() {
+        eprintln!("  {:<10} {}", if i == 0 { "log" } else { "" }, dir.display());
+    }
     if let Some(tok) = auth_token {
         eprintln!("  auth       {tok}");
         eprintln!("             (clients: --auth-token {tok}  or  TETHER_AUTH_TOKEN={tok})");
@@ -559,6 +594,14 @@ async fn main() -> Result<()> {
         std::collections::HashMap::new();
     let mut serial_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
+    let log_base = match args.no_log {
+        true => None,
+        false => args.log_dir.clone().filter(|d| !d.as_os_str().is_empty()).or_else(history::default_dir),
+    };
+    if log_base.is_none() && !args.no_log {
+        tracing::warn!("no home directory, so no log file; --log-dir sets one");
+    }
+
     for spec in specs {
         let data_bits = match spec.data_bits {
             Some(n) => SerialDataBits::from_u8(n).ok_or_else(|| {
@@ -608,9 +651,18 @@ async fn main() -> Result<()> {
         let reconnected = Arc::new(tokio::sync::Notify::new());
         let (events_tx, _) =
             tokio::sync::broadcast::channel::<crate::state::DeviceEvent>(32);
+        let log = match &log_base {
+            Some(base) => log::DeviceLog::start(base, &spec.id, args.log_max_mb << 20).unwrap_or_else(|e| {
+                tracing::warn!(device = %spec.id, dir = %base.display(), error = %e, "can't keep a log file; continuing without");
+                Default::default()
+            }),
+            None => Default::default(),
+        };
+        log.event(format!("tetherd {} started", env!("CARGO_PKG_VERSION")));
         let (writer, serial_control, task) = serial::spawn(
             cfg_shared.clone(),
             buffer.clone(),
+            log.clone(),
             device_state.clone(),
             force_reconnect.clone(),
             reconnected.clone(),
@@ -644,6 +696,7 @@ async fn main() -> Result<()> {
         let device = Arc::new(crate::state::Device {
             id: spec.id.clone(),
             buffer,
+            log,
             writer,
             serial_control,
             config: cfg_shared,
@@ -806,6 +859,10 @@ async fn main() -> Result<()> {
     }
     if !args.no_uds {
         let _ = std::fs::remove_file(&socket_path);
+    }
+    for dev in state.devices.values() {
+        dev.log.event("tetherd stopped");
+        dev.log.stop();
     }
     Ok(())
 }
