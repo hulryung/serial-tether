@@ -27,7 +27,10 @@ use crate::state::DaemonState;
 
 /// The wire `DeviceInfo` for a device as it is right now.
 fn device_info(dev: &crate::state::Device) -> DeviceInfo {
-    let connected = dev.state.lock().connected;
+    let (connected, connect_error) = {
+        let st = dev.state.lock();
+        (st.connected, st.last_disconnect_reason.clone())
+    };
     let cfg = dev.config.lock().clone();
     let (detected_shell, detected_prompt) = detect_console(dev);
     DeviceInfo {
@@ -44,6 +47,7 @@ fn device_info(dev: &crate::state::Device) -> DeviceInfo {
         newline: dev.console.newline.clone(),
         detected_shell,
         detected_prompt,
+        connect_error,
     }
 }
 
@@ -677,6 +681,7 @@ pub async fn list_devices(
                 newline: d.console.newline.clone(),
                 detected_shell,
                 detected_prompt,
+                connect_error: st.last_disconnect_reason,
             }
         })
         .collect();

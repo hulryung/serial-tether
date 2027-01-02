@@ -273,6 +273,45 @@ After a timeout the output so far is still printed, and the command may still be
 running on the device: look with `tether log`, stop it with
 `tether send $'\x03'`. Background: [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md).
 
+### Background daemon
+
+#### `start`
+
+Keep the boards open in the background. Saves the boards you name in the
+[config file](#config-file) and starts a `tetherd` with everything in it, detached
+from the terminal.
+
+```
+tether start [OPTIONS] [BOARD]...
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `[NAME=]PORT[,KEY=VAL...]` | — | Boards to add or change, as in a [`-D` spec](#-d-spec-forms). Without a name: `board0`, `board1`, … Without any board, and none saved yet: the only USB serial port. |
+| `-b, --baud <BAUD>` | `115200` | Baud rate of the boards named here. |
+| `--config <FILE>` | `~/.config/tether/config.toml` | Another config file. Same as `TETHER_CONFIG`. |
+
+- If a daemon is running already, it says so and exits 0. Asked for other settings
+  than the saved ones, it changes nothing and exits 1: `tether stop` first.
+- A board that isn't plugged in is no error; the daemon opens it when it appears.
+- It refuses a port that another tether daemon has open, and a port that doesn't
+  exist, unless it was saved before.
+- It doesn't come back by itself after a reboot; run `tether start` again.
+- `--json`: `{started, socket, pid, config, log, devices}`, with `devices` as in
+  `list-devices`.
+
+```sh
+tether start board0=/dev/ttyUSB0 board1=/dev/ttyUSB1,baud=9600
+tether start                                    # from then on
+tether --name lab start --config lab.toml       # a second, independent daemon
+```
+
+#### `stop`
+
+Stop the daemon at the default socket (or `--name` / `-s`) and wait until its ports
+are free. Everybody using it is disconnected. Works for a `tetherd` started by hand
+too. Exits 0 if none is running. `--json`: `{stopped, socket, pid}`.
+
 ### Inspection
 
 #### `status`
@@ -534,12 +573,16 @@ No subcommand-specific flags.
 ## `tetherd` reference
 
 ```
-tetherd --device <[ID=]PATH[,KEY=VAL...]> [OPTIONS]
+tetherd [--device <[ID=]PATH[,KEY=VAL...]>]... [OPTIONS]
 ```
+
+Without `--device`, the boards come from the [config file](#config-file).
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-D, --device <SPEC>` | — | Serial device to manage; repeatable for multiple devices. See spec table below. |
+| `--config <FILE>` | `~/.config/tether/config.toml` | Config file, used without `-D`. Same as `TETHER_CONFIG`. |
+| `--check-config` | off | Check the config file and exit. |
 | `-b, --baud <BAUD>` | `115200` | Baud fallback for devices without an inline `baud=`. |
 | `--data-bits <N>` | `8` | Data bits fallback: `5`\|`6`\|`7`\|`8`. |
 | `--parity <P>` | `none` | Parity fallback: `none`\|`odd`\|`even`. |
@@ -573,6 +616,7 @@ omitted:
 | `parity` | `none`\|`odd`\|`even` | Parity. |
 | `stop-bits` | `1`\|`2` | Stop bits. |
 | `flow` | `none`\|`software`\|`hardware` | Flow control. |
+| `usb` | `VID:PID[:SERIAL]` | Use the adapter with this USB identity, whatever its port is called; the path only decides between identical ones. `tether start` fills it in. Without it, a board is still followed to a new name while the daemon runs, but anything that turns up under the old name is accepted too. |
 | `pty` / `pty=<PATH>` | — | Also expose a daemon-side virtual serial port for a non-tether tool. Bare `pty` links at `/tmp/tether-<id>.pty`; `pty=<PATH>` uses your own path. A PTY has no modem lines or real baud — DTR/RTS auto-reset and mid-stream baud changes aren't forwarded through it. |
 | `shell` | `posix`\|`uboot`\|`nsh`\|`none` (default: recognised from the output, else `posix`) | Console personality; rarely needed. `uboot` forces CR-only framing for `exec`/`run` and defaults `newline=cr`; `nsh` (NuttX) makes `exec` fit NSH's short line limit and defaults `newline=cr` and `prompt=nsh> `; `none` means no shell: `exec` waits for `prompt=` if that is set, else refuses immediately. |
 | `prompt` | regex | Default `-u` for `run`/`sync`. Must not contain a comma (the spec is comma-delimited). |
@@ -587,6 +631,34 @@ tetherd -D /dev/ttyUSB0 --tcp                                  # expose over TCP
 tetherd -D 'board0=/dev/ttyUSB0' -D 'board1=/dev/ttyUSB1,baud=9600'   # multi-device
 tetherd -D 'board=/dev/ttyUSB0,shell=uboot,prompt==> ',newline=cr'    # console personality
 ```
+
+### Config file
+
+`~/.config/tether/config.toml` (`$XDG_CONFIG_HOME/tether/config.toml` if that is
+set). Written by `tether start BOARD`, read whenever a daemon starts without `-D`.
+Edit it freely; comments are kept. Changes apply after `tether stop` and
+`tether start`.
+
+```toml
+[device.board0]
+port = "/dev/ttyUSB0"
+usb = "10c4:ea60:0001"      # found by this, whatever the port is called
+baud = 921600
+
+[device.uboot]
+port = "/dev/serial/by-path/pci-0000:00:14.0-usb-0:2:1.0-port0"
+shell = "uboot"
+prompt = "MYBOARD> "
+pty = true
+```
+
+A device takes `port` and the inline keys above. At the top of the file:
+
+| Key | Meaning |
+|---|---|
+| `baud` | For devices without their own (default `115200`). |
+| `tcp`, `auth_token` | Also listen on TCP, e.g. `tcp = "0.0.0.0:5557"`. The token is required. |
+| `buffer_capacity` | Ring buffer size per device, in bytes. |
 
 ## Exit codes
 
@@ -631,6 +703,7 @@ as text on stderr.
 |---|---|
 | `TETHER_SOCKET` | Same as `--socket`. Ignored with `-s`, `--name` or `-D`. |
 | `TETHER_DEVICE` | Same as `--device-id`. Ignored with `-d` or `-D`. |
+| `TETHER_CONFIG` | Same as `--config` of `tether start` and `tetherd`. |
 | `TETHER_NONINTERACTIVE=1` | Same as `--no-interactive`. |
 | `TETHER_AUTH_TOKEN` | Same as `--auth-token` (client-side, for TCP transport). |
 | `TETHER_PTY` | Set by `tether pty -- <EXEC>...` in the spawned child's environment to the virtual port's path (in addition to `{}` substitution in its args). |

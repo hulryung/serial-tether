@@ -72,7 +72,11 @@ pub fn print_status(v: &Value, only: Option<&str>, force_json: bool) {
             (true, _) => "connected",
             _ => "disconnected",
         };
-        println!("device:   {}  ({state})", text(&row["id"]));
+        let why = match d["connect_error"].as_str() {
+            Some(e) if state == "disconnected" => format!(": {e}"),
+            _ => String::new(),
+        };
+        println!("device:   {}  ({state}{why})", text(&row["id"]));
         println!("port:     {}  {} baud  {}", text(&d["path"]), d["baud"], framing(d));
         println!("console:  {}", console(d));
         let sessions = row["sessions"].as_array().cloned().unwrap_or_default();

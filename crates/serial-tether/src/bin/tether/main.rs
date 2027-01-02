@@ -3,11 +3,16 @@
 //!
 //! Exit codes are defined by `CliError::describe` in rpc.rs.
 
+mod background;
 mod cli;
 mod commands;
+#[path = "../../shared/config.rs"]
+mod config;
 mod connect;
 mod exec;
 mod output;
+#[path = "../../shared/ports.rs"]
+mod ports;
 #[cfg(unix)]
 mod pty;
 mod reset;

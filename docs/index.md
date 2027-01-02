@@ -88,8 +88,8 @@ tether log                    # what the board printed so far
 tether agents
 ```
 
-Keep the port available without an open terminal, or share it with another
-machine: `tetherd -D /dev/ttyUSB0 --tcp`. The
+Keep the port available without an open terminal: `tether start`. Share it with
+another machine: `tetherd -D /dev/ttyUSB0 --tcp`. The
 [Getting Started](/GETTING_STARTED) guide has the full walkthrough, and
 [Setting up an AI agent](/AI_AGENT_GUIDE) the text to give your agent.
 

@@ -312,7 +312,11 @@ device-targeted RPCs.
 `-D shell=|prompt=|newline=` spec). `shell` defaults to `"posix"` and is always
 present; `prompt`/`newline` are omitted when unset. `detected_shell` and
 `detected_prompt` are what the daemon recognised in the output, kept until
-another prompt shows up, and omitted until then; a configured value takes precedence. These fields also appear on
+another prompt shows up, and omitted until then; a configured value takes precedence.
+`connect_error` is why the port isn't open ("not plugged in ..."), omitted while
+it is. `path` is where the board is now: it changes when a replugged adapter comes
+back under another name, and the `reconnected` notification then has a `detail` of
+"now at <path>". These fields also appear on
 `device` in `status` / `hello`. `default_device` is the id selected when a
 client omits `device_id`.
 Multi-device daemons return `AmbiguousDevice` for any device-targeted

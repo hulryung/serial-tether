@@ -133,6 +133,10 @@ pub struct DeviceInfo {
     /// Only present when `prompt` was not configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_prompt: Option<String>,
+    /// Why the port isn't open, e.g. "not plugged in". Absent while connected
+    /// and until the first attempt is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_error: Option<String>,
 }
 
 /// Compact summary used in `list_devices` and the new `StatusResult.devices`
@@ -169,6 +173,9 @@ pub struct DeviceSummary {
     /// See [`DeviceInfo::detected_prompt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_prompt: Option<String>,
+    /// See [`DeviceInfo::connect_error`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

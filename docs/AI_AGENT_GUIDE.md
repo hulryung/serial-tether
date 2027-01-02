@@ -12,10 +12,10 @@ Either keep your own terminal open:
 tether /dev/ttyUSB0
 ```
 
-or run a daemon that stays up after you close it:
+or keep the port open in the background:
 
 ```sh
-tetherd -D /dev/ttyUSB0 -b 115200
+tether start /dev/ttyUSB0 -b 115200    # later just `tether start`
 ```
 
 The agent's commands find both without any setting.
