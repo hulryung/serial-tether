@@ -16,6 +16,7 @@ you're trying to do, not by feature — pick your row and go.
 | Set up an AI agent | [AI_AGENT_GUIDE.md](AI_AGENT_GUIDE.md) — what to tell it and how to check; the agent itself reads [AGENT_USAGE.md](AGENT_USAGE.md), printed by `tether agents` |
 | Integrate programmatically / speak the wire protocol | [PROTOCOL.md](PROTOCOL.md) — JSON-RPC 2.0 / NDJSON spec |
 | Run `exec` against U-Boot or another non-POSIX shell | [EXEC_NONPOSIX_SHELLS.md](EXEC_NONPOSIX_SHELLS.md) |
+| Check that `tether` works with my board | [BOARD_TESTING.md](BOARD_TESTING.md) — one script, and what has been tried |
 
 ## What each doc covers
 

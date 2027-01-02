@@ -1227,12 +1227,47 @@ fn unfinished_escape(bytes: &[u8]) -> &[u8] {
     let finished = match &bytes[esc + 1..] {
         [] => false,
         [b'[', params @ ..] => params.iter().any(|b| (0x40..=0x7e).contains(b)),
+        // The ESC of its own `ESC \` terminator would have been found instead.
+        [b']', text @ ..] => osc_len(text) != OscEnd::Missing,
         _ => true,
     };
     if finished { &[] } else { &bytes[esc..] }
 }
 
-/// Strip CSI escapes plus single-character ESC sequences.
+/// Where the text of an OSC sequence (`ESC ]` text `BEL`, or `ESC \` at the
+/// end) stops.
+#[derive(Debug, PartialEq, Eq)]
+enum OscEnd {
+    /// This many bytes, terminator included.
+    At(usize),
+    /// Still coming.
+    Missing,
+    /// Not an OSC after all: line noise must not swallow the output behind it.
+    NotOsc,
+}
+
+fn osc_len(text: &[u8]) -> OscEnd {
+    for (i, b) in text.iter().enumerate().take(MAX_OSC) {
+        match b {
+            0x07 => return OscEnd::At(i + 1),
+            0x1b => match text.get(i + 1) {
+                Some(b'\\') => return OscEnd::At(i + 2),
+                Some(_) => return OscEnd::NotOsc,
+                None => return OscEnd::Missing,
+            },
+            b'\r' | b'\n' => return OscEnd::NotOsc,
+            _ => {}
+        }
+    }
+    if text.len() >= MAX_OSC { OscEnd::NotOsc } else { OscEnd::Missing }
+}
+
+/// Longest OSC text to believe in. Window titles hold a path; systemd's shell
+/// integration sends a few hundred bytes.
+const MAX_OSC: usize = 1024;
+
+/// Strip CSI and OSC escapes plus single-character ESC sequences. Many Linux
+/// prompts set the window title through an OSC.
 fn strip_ansi_bytes(input: &[u8]) -> Vec<u8> {
     strip_ansi_mapped(input).0
 }
@@ -1252,6 +1287,13 @@ fn strip_ansi_mapped(input: &[u8]) -> (Vec<u8>, Vec<usize>) {
                     i += 1;
                 }
                 if i < input.len() { i += 1; }
+            } else if input[i] == b']' {
+                i += 1;
+                match osc_len(&input[i..]) {
+                    OscEnd::At(n) => i += n,
+                    OscEnd::Missing => break,
+                    OscEnd::NotOsc => {}
+                }
             } else {
                 i += 1;
             }
@@ -1349,6 +1391,18 @@ mod tests {
         assert_eq!(unfinished_escape(b"\x1bM"), b"");
         assert_eq!(unfinished_escape(b"nsh> "), b"");
         assert_eq!(unfinished_escape(b""), b"");
+    }
+
+    #[test]
+    fn strips_window_titles_but_not_what_follows_noise() {
+        let strip = |s: &str| String::from_utf8(strip_ansi_bytes(s.as_bytes())).unwrap();
+        assert_eq!(strip("\x1b]0;pi@rpi: ~\x07\x1b[01;32mpi@rpi\x1b[00m:~ $ "), "pi@rpi:~ $ ");
+        assert_eq!(strip("a\x1b]3008;start=1\x1b\\b"), "ab");
+        assert_eq!(strip("a\x1b]0;half a tit"), "a");
+        assert_eq!(strip("a\x1b]noise\r\nb"), "anoise\r\nb");
+        assert_eq!(strip(&format!("\x1b]{}", "x".repeat(MAX_OSC))).len(), MAX_OSC);
+        assert_eq!(unfinished_escape(b"$ \x1b]0;half"), b"\x1b]0;half");
+        assert_eq!(unfinished_escape(b"\x1b]0;title\x07$ "), b"");
     }
 
     // ---------- Writer-lock state transitions ----------
