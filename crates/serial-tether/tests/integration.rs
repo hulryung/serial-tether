@@ -165,6 +165,7 @@ impl Drop for Daemon {
 fn spawn_daemon(specs: &[String]) -> Daemon {
     let socket = unique_socket();
     let mut cmd = Command::new(TETHERD);
+    cmd.env("TETHER_NO_LOG", "1");
     cmd.arg("-s").arg(&socket);
     for spec in specs {
         cmd.arg("-D").arg(spec);
@@ -197,6 +198,7 @@ fn spawn_daemon_with_fd_limit(specs: &[String], nofile: u64) -> Daemon {
 
     let socket = unique_socket();
     let mut cmd = Command::new(TETHERD);
+    cmd.env("TETHER_NO_LOG", "1");
     cmd.arg("-s").arg(&socket);
     for spec in specs {
         cmd.arg("-D").arg(spec);
@@ -1247,7 +1249,7 @@ fn a_private_daemon_is_found_by_device_id() {
     let id = format!("join{}", std::process::id());
     let _d = spawn_daemon(&[format!("{id}={}", pair.a)]);
     let tether = |args: &[&str], dev: &str| {
-        let out = Command::new(TETHER).args(args).env("TETHER_DEVICE", dev).output().unwrap();
+        let out = Command::new(TETHER).env("TETHER_NO_LOG", "1").args(args).env("TETHER_DEVICE", dev).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
     assert_eq!(tether(&["-d", &id, "exec", "hi"], ""), (Some(8), "ran hi\r\n".into()));

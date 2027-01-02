@@ -32,6 +32,7 @@ use crate::state::DaemonState;
 pub struct ConnState {
     initialized: Mutex<bool>,
     client_kind: Mutex<Option<String>>,
+    user: Mutex<Option<String>>,
     sessions: Mutex<HashSet<String>>,
     /// Subset of `sessions` the fan-out tasks deliver to. A session joins only
     /// once its `attach` response is queued: clients can't route `data` for a
@@ -50,6 +51,7 @@ impl ConnState {
         Self {
             initialized: Mutex::new(false),
             client_kind: Mutex::new(None),
+            user: Mutex::new(None),
             sessions: Mutex::new(HashSet::new()),
             streaming: Mutex::new(HashSet::new()),
             streaming_changed: Notify::new(),
@@ -59,9 +61,23 @@ impl ConnState {
     pub fn requires_auth(&self) -> bool {
         self.requires_auth
     }
-    pub fn set_initialized(&self, kind: String) {
+    pub fn set_initialized(&self, kind: String, user: Option<String>) {
         *self.initialized.lock() = true;
         *self.client_kind.lock() = Some(kind);
+        *self.user.lock() = user;
+    }
+    /// `, by kim@mac`, or nothing if the client didn't say.
+    pub fn by(&self) -> String {
+        self.user.lock().as_deref().map(|u| format!(", by {u}")).unwrap_or_default()
+    }
+    /// How the log names this client: `what` it is, and who runs it.
+    pub fn sender(&self, what: &str) -> String {
+        let one_line = |s: &str| s.replace(|c: char| c.is_control() || c == ']', "?");
+        match self.user.lock().as_deref() {
+            // `tether pty` already has the user in its label.
+            Some(user) if !what.contains(user) => one_line(&format!("{what} {user}")),
+            _ => one_line(what),
+        }
     }
     pub fn is_initialized(&self) -> bool {
         *self.initialized.lock()
@@ -292,7 +308,7 @@ where
 /// importantly `send` — is dispatched inline, in arrival order, so writes reach
 /// the device in exactly the order the client issued them.
 fn is_blocking_method(method: &str) -> bool {
-    matches!(method, "expect" | "run" | "reconnect" | "lock")
+    matches!(method, "expect" | "run" | "reconnect" | "lock" | "read_log")
 }
 
 async fn dispatch(
@@ -319,6 +335,7 @@ async fn dispatch(
         "unlock" => handlers::unlock(state, conn, params).await,
         "status" => handlers::status(state, conn, params).await,
         "list_ports" => handlers::list_ports(state, conn, params).await,
+        "read_log" => handlers::read_log(state, conn, params).await,
         "list_devices" => handlers::list_devices(state, conn, params).await,
         "set_device" => handlers::set_device(state, conn, params).await,
         "reconnect" => handlers::reconnect(state, conn, params).await,

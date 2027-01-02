@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Serial Tether end-to-end smoke test using a virtual PTY echo device.
 set -euo pipefail
+export TETHER_NO_LOG=1
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TETHERD="$ROOT/target/debug/tetherd"

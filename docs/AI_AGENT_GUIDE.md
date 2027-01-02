@@ -74,7 +74,9 @@ board is still booting, waits for a login, or runs at another baud rate. See
 - You can type at any time. During an `exec` your keys still reach the board and
   can end up in the agent's command, so wait for the prompt, or press Ctrl-C if
   you want to stop it.
-- `tether status` lists who is connected.
+- `tether status` lists who is connected, and `tether log --history` shows who
+  typed what. Set `TETHER_USER=claude` in the agent's environment to tell it from
+  you; otherwise both appear under your user name.
 - `tether disconnect` releases the port and keeps everyone off it, including the
   agent, until `tether connect`.
 

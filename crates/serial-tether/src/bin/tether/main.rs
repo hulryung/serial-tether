@@ -7,6 +7,8 @@ mod cli;
 mod commands;
 mod connect;
 mod exec;
+#[path = "../../history.rs"]
+mod history;
 mod output;
 #[cfg(unix)]
 mod pty;

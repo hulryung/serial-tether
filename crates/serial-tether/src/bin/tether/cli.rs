@@ -2,6 +2,9 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::history::{parse_time, Query};
+use crate::rpc::CliError;
+
 /// The command list, grouped by who reaches for it. Replaces clap's flat list
 /// of every subcommand; a test checks that none is missing.
 const HELP_TEMPLATE: &str = "\
@@ -16,7 +19,7 @@ For people:
 
 For scripts and AI agents (add --json for structured results):
   exec          Run a command: prints its output, exits with its status
-  log           Print what the device has output so far
+  log           Print what the device has output so far, or hours ago (--since 8h)
   agents        Print the one-page guide for AI agents
 
 When `exec` doesn't fit (no prompt, boot menus, raw bytes):
@@ -154,6 +157,48 @@ pub struct Cli {
     pub cmd: Option<Cmd>,
 }
 
+/// The flags of `log` that make it read the log file.
+#[derive(clap::Args, Debug, Clone, Default)]
+#[command(next_help_heading = "From the log file")]
+pub struct LogFileArgs {
+    /// From this time on: 30m, 8h, 2d (ago), 03:00, "2027-01-03 03:00".
+    #[arg(long, value_name = "TIME", conflicts_with = "from_seq")]
+    pub since: Option<String>,
+    /// Up to this time.
+    #[arg(long, value_name = "TIME", conflicts_with = "from_seq")]
+    pub until: Option<String>,
+    /// Only lines that match this regex ("(?i)" ignores case).
+    #[arg(long, value_name = "REGEX", conflicts_with = "from_seq")]
+    pub grep: Option<String>,
+    /// Use the log file without any of the above: the last 100 lines, or -n.
+    #[arg(long, conflicts_with = "from_seq")]
+    pub history: bool,
+}
+
+impl LogFileArgs {
+    pub fn wanted(&self) -> bool {
+        self.history || self.since.is_some() || self.until.is_some() || self.grep.is_some()
+    }
+
+    /// `-n`, or 100 if nothing else limits how much there is.
+    pub fn line_limit(&self, lines: Option<usize>) -> Option<usize> {
+        lines.or(if self.since.is_none() && self.grep.is_none() { Some(100) } else { None })
+    }
+
+    pub fn query(&self) -> Result<Query, CliError> {
+        let time = |t: &Option<String>| {
+            t.as_ref().map(|t| parse_time(t, chrono::Local::now())).transpose().map_err(CliError::Usage)
+        };
+        let grep = self.grep.as_ref().map(|g| regex::Regex::new(g)).transpose();
+        Ok(Query {
+            since: time(&self.since)?,
+            until: time(&self.until)?,
+            grep: grep.map_err(|e| CliError::Usage(format!("--grep: {e}")))?,
+            ..Default::default()
+        })
+    }
+}
+
 #[derive(Subcommand, Debug, Clone)]
 pub enum Cmd {
     // ──────── Interactive ────────
@@ -191,6 +236,12 @@ pub enum Cmd {
     /// Reads the daemon's buffer (64 KiB by default), so it also shows what
     /// came before you looked: a boot log, a crash. Never touches the device.
     /// `tail` is the one that keeps following.
+    ///
+    /// For anything older, `--since`, `--until`, `--grep` and `--history` read
+    /// the log file instead. It has the time of every line, what was typed and
+    /// by whom, and when the port came and went, and it outlives the daemon:
+    ///   tether log --since 8h --grep '(?i)panic|error'
+    ///   tether log --since 03:10 --until 03:15
     Log {
         /// Only the last N lines [default: 100, or all with --from-seq].
         #[arg(short = 'n', long)]
@@ -202,6 +253,8 @@ pub enum Cmd {
         /// At most this much; older output is dropped first.
         #[arg(long, default_value_t = 65536)]
         max_output_bytes: u64,
+        #[command(flatten)]
+        file: LogFileArgs,
     },
     /// Send CR and wait until the device goes idle; print the last line as a
     /// prompt candidate.

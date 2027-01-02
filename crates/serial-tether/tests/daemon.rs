@@ -74,6 +74,8 @@ fn spawn_daemon(dev: &FakeDevice, extra: &[&str]) -> Daemon {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let socket = format!("/tmp/tetherd-daemon-it-{}-{n}.sock", std::process::id());
     let child = Command::new(TETHERD)
+        // Keep out of the developer's own logs.
+        .env("TETHER_NO_LOG", if extra.contains(&"--log-dir") { "" } else { "1" })
         .args(["-s", &socket, "-D", &dev.path])
         .args(extra)
         .stdout(Stdio::null())
@@ -439,4 +441,75 @@ fn expect_positions_count_stripped_escapes() {
     assert_eq!((&m["match_seq"], &m["end_seq"]), (&json!(13), &json!(15)));
     // The cursor is past the prompt, so it isn't found a second time.
     assert_eq!(c.call("expect", p)["error"]["code"], json!(-32001));
+}
+
+// ---------- Log file ----------
+
+fn log_dir() -> String {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}/tether-log-it-{}-{n}", std::env::temp_dir().display(), std::process::id())
+}
+
+/// Run `tether` as `kim`; `dir` is where it looks if no daemon answers.
+fn tether(socket: &str, dir: &str, args: &[&str]) -> (String, String) {
+    let out = Command::new(TETHER)
+        .args(["-s", socket])
+        .args(args)
+        .envs([("TETHER_USER", "kim"), ("TETHER_LOG_DIR", dir)])
+        .output()
+        .expect("run tether");
+    (String::from_utf8_lossy(&out.stdout).into(), String::from_utf8_lossy(&out.stderr).into())
+}
+
+/// The night's crash is still there in the morning: after more output than the
+/// buffer holds, and after the daemon was killed.
+#[test]
+fn the_log_file_outlives_the_buffer_and_the_daemon() {
+    let mut dev = FakeDevice::new();
+    let dir = log_dir();
+    let d = spawn_daemon(&dev, &["--log-dir", &dir, "--buffer-capacity", "1024"]);
+    dev.emit(b"Kernel panic - not syncing\r\n");
+    for i in 0..100 {
+        dev.emit(format!("rebooting, line {i:04}\r\n").as_bytes());
+    }
+    tether(&d.socket, &dir, &["send", "dmesg", "--newline", "cr"]);
+    dev.emit(b"login: ");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let all = loop {
+        let (text, err) = tether(&d.socket, &dir, &["log", "--since", "1h"]);
+        if text.ends_with("< login:\n") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "{text}\n{err}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for want in [" * tetherd ", " * connected: ", " < Kernel panic - not syncing\n", "line 0099\n", " > [tether send kim] dmesg\n"] {
+        assert!(all.contains(want), "{want:?} is missing:\n{all}");
+    }
+    let (buffered, _) = tether(&d.socket, &dir, &["log", "-n", "1000"]);
+    assert!(!buffered.contains("panic"), "the buffer was meant to be too small");
+
+    let (json, _) = tether(&d.socket, &dir, &["--json", "log", "--grep", "dmesg"]);
+    let v: Value = serde_json::from_str(&json).expect(&json);
+    let e = &v["entries"][0];
+    assert_eq!((&e["kind"], &e["from"], &e["text"]), (&json!("input"), &json!("tether send kim"), &json!("dmesg")));
+    assert_eq!(v["truncated"], json!(false));
+
+    let socket = d.socket.clone();
+    drop(d); // SIGKILL
+    let (text, err) = tether(&socket, &dir, &["log", "--grep", "panic"]);
+    assert!(text.contains("Kernel panic") && text.lines().count() == 1, "{text}\n{err}");
+    assert!(err.contains("no daemon is running"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn no_log_means_no_files() {
+    let dev = FakeDevice::new();
+    let dir = log_dir();
+    let d = spawn_daemon(&dev, &["--log-dir", &dir, "--no-log"]);
+    let (_, err) = tether(&d.socket, &dir, &["log", "--history"]);
+    assert!(err.contains("keeps no log file"), "{err}");
+    assert!(!Path::new(&dir).exists());
 }

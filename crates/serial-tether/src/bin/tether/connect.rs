@@ -9,7 +9,9 @@ use tokio_util::codec::Framed;
 
 use tether_protocol::NdjsonCodec;
 
-use crate::cli::{is_scripted, Cli, Cmd, AGENTS_GUIDE};
+use crate::cli::{is_scripted, Cli, Cmd, LogFileArgs, AGENTS_GUIDE};
+use crate::history;
+use crate::output::print_history;
 use crate::commands::run_with_stream;
 use crate::rpc::{call, CliError};
 
@@ -252,6 +254,16 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
         }
     }
 
+    // The log file outlives the daemon, and looking at it is no reason to open
+    // a port.
+    if let (Some(Cmd::Log { lines, max_output_bytes, file, .. }), None) = (&cli.cmd, &cli.device) {
+        if let (true, Endpoint::Uds(path)) = (file.wanted(), endpoint_kind(cli.socket.as_deref().unwrap())) {
+            if !uds_daemon_alive(path).await {
+                return read_log_files(&cli, file, *lines, *max_output_bytes);
+            }
+        }
+    }
+
     if !explicit_endpoint && cli.device.is_none() && cli.device_id.is_none() && interactive {
         if let Endpoint::Uds(path) = endpoint_kind(cli.socket.as_deref().unwrap()) {
             if !uds_daemon_alive(path).await {
@@ -349,6 +361,55 @@ pub async fn run(mut cli: Cli) -> Result<(), CliError> {
             run_with_stream(framed, cli).await
         }
     }
+}
+
+/// `log --since ...` with no daemon running.
+fn read_log_files(
+    cli: &Cli,
+    file: &LogFileArgs,
+    lines: Option<usize>,
+    max_output_bytes: u64,
+) -> Result<(), CliError> {
+    let mut q = file.query()?;
+    q.lines = file.line_limit(lines);
+    q.max_bytes = max_output_bytes as usize;
+    let base = history::default_dir().unwrap_or_default();
+    let none = |what: String| {
+        CliError::Connection(format!("no daemon is running, and {what} in {}", base.display()))
+    };
+    let dir = match &cli.device_id {
+        Some(id) => history::device_dir(&base, id),
+        None => {
+            let mut dirs: Vec<_> = std::fs::read_dir(&base)
+                .map(|d| d.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_dir()).collect())
+                .unwrap_or_default();
+            dirs.sort();
+            match dirs.as_slice() {
+                [] => return Err(none("there are no log files".into())),
+                [one] => one.clone(),
+                many => {
+                    let names: Vec<_> =
+                        many.iter().filter_map(|d| Some(d.file_name()?.to_string_lossy())).collect();
+                    return Err(CliError::Usage(format!(
+                        "no daemon is running, and there are logs of several devices; pick one with \
+                         -d: {}",
+                        names.join(", ")
+                    )));
+                }
+            }
+        }
+    };
+    let (text, truncated) = history::read(&dir, &q).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            none(format!("there is no log of {:?}", cli.device_id.as_deref().unwrap_or("?")))
+        }
+        _ => CliError::Connection(format!("reading {}: {e}", dir.display())),
+    })?;
+    if !cli.json {
+        eprintln!("tether: no daemon is running; this is from {}", dir.display());
+    }
+    print_history(&text, truncated, q.lines, &dir.display().to_string(), cli.json);
+    Ok(())
 }
 
 /// A daemon found running on this machine.
@@ -485,8 +546,15 @@ pub struct DaemonGuard {
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            // SIGTERM first; if the daemon ignores it we'd ideally escalate,
-            // but for a one-shot client exit "best effort" is fine.
+            // SIGTERM first, so that it finishes its log file.
+            // SAFETY: the child isn't reaped yet, so the pid is still its own.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            for _ in 0..50 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

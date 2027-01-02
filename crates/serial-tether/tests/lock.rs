@@ -102,7 +102,7 @@ impl Drop for Daemon {
 
 fn spawn_daemon(pty_path: &str) -> Daemon {
     let socket = unique_socket();
-    let mut child = Command::new(TETHERD)
+    let mut child = Command::new(TETHERD).env("TETHER_NO_LOG", "1")
         .arg("-s")
         .arg(&socket)
         .arg("-D")

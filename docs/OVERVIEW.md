@@ -216,9 +216,9 @@ Lower-level commands sit underneath:
   passthrough; complex full-screen TUIs on the device may not render
   perfectly.
 
-- **Not a recorder/replayer.** `tether tail | tee` gets you a flat log.
-  Time-stamped or replayable session capture is left to whatever logging
-  tooling you already use.
+- **Not a replayer.** The daemon keeps a time-stamped log file of everything
+  printed and typed (`tether log --since 8h`), but it is text for reading, not
+  a byte-exact capture that can be played back.
 
 - **Not for high-rate binary protocols.** It works fine for any baud
   most embedded boards use, but if you're streaming 4 Mbps of binary

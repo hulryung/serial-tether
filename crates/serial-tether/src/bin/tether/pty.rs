@@ -257,6 +257,20 @@ pub fn pty_label(link: &str) -> String {
     }
 }
 
+/// Who runs this client, for the log: `TETHER_USER`, else `user@host`.
+pub fn user_name() -> String {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    if let Some(name) = var("TETHER_USER") {
+        return name;
+    }
+    let host = hostname_best_effort().unwrap_or_default();
+    let host = host.split('.').next().unwrap_or_default();
+    match var("USER").or_else(|| var("LOGNAME")) {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
+    }
+}
+
 pub fn hostname_best_effort() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: buf is a valid, sized C buffer for gethostname to fill.

@@ -87,7 +87,8 @@ When a connection drops, every session it owned is automatically detached. Sessi
   "client":{
     "name":"tether",
     "version":"0.1.0",
-    "kind":"agent"               // "human" | "agent" | "logger"
+    "kind":"agent",              // "human" | "agent" | "logger"
+    "user":"kim@mac"             // optional: who runs the client, for the log file
   },
   "auth_token":"..."             // required on TCP transport
 }}
@@ -258,6 +259,9 @@ The targeted request responds with `-32800 cancelled`. If the request has alread
      ]
    }}
 ```
+
+Each entry of `devices` also has `log_dir`, the directory of that device's log files
+on the daemon's machine, unless the daemon keeps none.
 
 `device.parity` is one of `"none" | "odd" | "even"`. `device.flow_control` is one of `"none" | "software" | "hardware"`.
 
@@ -447,6 +451,33 @@ longer than a single `run`.
   device also backs off while an exclusive lock is held: it drops bytes
   written by the host tool rather than interleaving them with the locking
   session's writes.
+
+### 6.15 `read_log`
+
+Read the device's log file. Needs no session.
+
+```jsonc
+{"method":"read_log","params":{
+   "device_id":"board0",                     // as in other device RPCs
+   "since":"2027-01-03T03:00:00+09:00",      // optional, RFC 3339, inclusive
+   "until":"2027-01-03T04:00:00+09:00",      // optional, RFC 3339, inclusive
+   "grep":"(?i)panic",                       // optional regex, applied to whole lines
+   "lines":100,                              // optional, the newest N matches
+   "max_bytes":65536                         // optional; default 65536, limit 393216
+ }}
+→ {"result":{
+     "text":"2027-01-03T03:12:45.123+09:00 < Kernel panic - not syncing\n",
+     "truncated":false,                      // older matches were left out
+     "log_dir":"/home/kim/.local/state/tether/log/board0"
+   }}
+```
+
+Each line of `text` is a local time with offset, a space, `<` (from the device),
+`>` (to the device) or `*` (an event), a space, and the text. After `>` the text
+begins with the sender in brackets, which never contain `]` themselves.
+
+Errors: `-32600 invalid_request` if the daemon keeps no log file,
+`-32602 invalid_params` for a bad time or regex.
 
 ## 7. Server → client notifications
 

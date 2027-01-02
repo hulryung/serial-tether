@@ -168,6 +168,15 @@ tether log -n 500                      # further back
 Unlike `tail`, it prints what is already there and exits: the boot log you
 missed, or the crash from a minute ago.
 
+For last night's crash, give it a time. It then reads the log file, where every
+line has its time and everything typed has its sender:
+
+```sh
+tether log --since 8h
+tether log --since 8h --grep '(?i)panic|error'
+tether log --since 03:10 --until 03:15
+```
+
 ### `exec` — run a command, get its output and exit code
 
 Works at any prompt: a Linux shell, U-Boot, NuttX, ESP-IDF, Zephyr. The console

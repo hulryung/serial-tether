@@ -81,6 +81,10 @@ pub struct ClientInfo {
     pub version: String,
     /// "human" | "agent" | "logger"
     pub kind: String,
+    /// Who is behind the client, e.g. `kim@mac`. For people reading the log;
+    /// not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +215,41 @@ pub struct PortInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListPortsResult {
     pub ports: Vec<PortInfo>,
+}
+
+// ---------- read_log ----------
+
+/// All fields are optional; without any, the whole log is a match and
+/// `max_bytes` limits what comes back.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadLogParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// RFC 3339, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// RFC 3339, inclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// Only lines this regex matches, sender included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<String>,
+    /// At most this many lines, the newest ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u64>,
+    /// At most this much text, the newest. Default 65536, limit 393216.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadLogResult {
+    /// Lines as they are in the file; see PROTOCOL.md for the format.
+    pub text: String,
+    /// Older lines matched too and were left out.
+    pub truncated: bool,
+    /// Where the files are, on the daemon's machine.
+    pub log_dir: String,
 }
 
 // ---------- set_device ----------
@@ -618,6 +657,10 @@ pub struct DeviceStatus {
     /// (via `disconnect_device`); auto-reconnect is paused.
     #[serde(default)]
     pub explicitly_disconnected: bool,
+    /// Where this device's log files are, on the daemon's machine. Absent if
+    /// it keeps none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<String>,
 }
 
 // ---------- Notification parameters ----------
